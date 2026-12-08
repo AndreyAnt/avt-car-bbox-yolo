@@ -7,7 +7,7 @@
             "count": 2,
             "items": [
               {
-                "app_version": "0.1.18",
+                "app_version": "0.1.19",
                 "bbox_xyxy": [
                   5503.612548828125,
                   1325.8834228515625,
@@ -126,7 +126,7 @@
       "DetectionResponse": {
         "examples": [
           {
-            "app_version": "0.1.18",
+            "app_version": "0.1.19",
             "bbox_xyxy": [
               5503.612548828125,
               1325.8834228515625,
@@ -142,7 +142,7 @@
             "wraps_x": true
           },
           {
-            "app_version": "0.1.18",
+            "app_version": "0.1.19",
             "filename": "empty-parking.jpg",
             "image_size": {
               "h": 960,
@@ -155,7 +155,7 @@
           "app_version": {
             "description": "Application version served by this container.",
             "examples": [
-              "0.1.18"
+              "0.1.19"
             ],
             "title": "App Version",
             "type": "string"
@@ -277,7 +277,7 @@
       "HealthResponse": {
         "examples": [
           {
-            "app_version": "0.1.18",
+            "app_version": "0.1.19",
             "car_class_ids": [
               2,
               5,
@@ -297,7 +297,7 @@
           "app_version": {
             "description": "Application version served by this container.",
             "examples": [
-              "0.1.18"
+              "0.1.19"
             ],
             "title": "App Version",
             "type": "string"
@@ -454,7 +454,7 @@
   "info": {
     "description": "Detects the main vehicle bounding box in regular and 360 panorama photos. Cars, trucks and buses are always included; vans use these categories in the bundled model. Horizontal panorama seam boxes are represented with `wraps_x=true` and may return `bbox_xyxy[2] < bbox_xyxy[0]`.",
     "title": "AVT Car Bounding Box YOLO API",
-    "version": "0.1.18"
+    "version": "0.1.19"
   },
   "openapi": "3.1.0",
   "paths": {
@@ -577,13 +577,13 @@
             }
           },
           {
-            "description": "Strength of the bbox vertical-center bonus. 0 ranks by area alone; 1 gives up to a 2x area multiplier at half the image height. Horizontal position does not affect priority.",
+            "description": "Strength of the bbox vertical-center bonus. 0 disables this bonus; 1 gives up to a 2x area multiplier at half the image height. Other optional priors are controlled separately.",
             "in": "query",
             "name": "vertical_center_weight",
             "required": false,
             "schema": {
               "default": 1.0,
-              "description": "Strength of the bbox vertical-center bonus. 0 ranks by area alone; 1 gives up to a 2x area multiplier at half the image height. Horizontal position does not affect priority.",
+              "description": "Strength of the bbox vertical-center bonus. 0 disables this bonus; 1 gives up to a 2x area multiplier at half the image height. Other optional priors are controlled separately.",
               "examples": [
                 1.0
               ],
@@ -591,6 +591,47 @@
               "minimum": 0.0,
               "title": "Vertical Center Weight",
               "type": "number"
+            }
+          },
+          {
+            "description": "Optional bonus for bbox centers near the panorama midpoint or horizontal seam. 0 disables it; 1 adds up to a 2x multiplier. Use only for captures with known center/seam alignment; arbitrary panorama yaw changes this priority.",
+            "in": "query",
+            "name": "horizontal_center_weight",
+            "required": false,
+            "schema": {
+              "default": 0.0,
+              "description": "Optional bonus for bbox centers near the panorama midpoint or horizontal seam. 0 disables it; 1 adds up to a 2x multiplier. Use only for captures with known center/seam alignment; arbitrary panorama yaw changes this priority.",
+              "examples": [
+                0.0,
+                1.0
+              ],
+              "maximum": 4.0,
+              "minimum": 0.0,
+              "title": "Horizontal Center Weight",
+              "type": "number"
+            }
+          },
+          {
+            "description": "Optional Gaussian vertical-center prior, expressed as a fraction of image height. Omit to preserve existing ranking. Smaller values favor a narrower band around mid-height. Intended for level raw exterior panoramas, not perspective previews or interior/detail shots. 0.035 is an experimental setting validated on one capture.",
+            "in": "query",
+            "name": "vertical_center_sigma",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maximum": 0.5,
+                  "minimum": 0.01,
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Optional Gaussian vertical-center prior, expressed as a fraction of image height. Omit to preserve existing ranking. Smaller values favor a narrower band around mid-height. Intended for level raw exterior panoramas, not perspective previews or interior/detail shots. 0.035 is an experimental setting validated on one capture.",
+              "examples": [
+                0.035
+              ],
+              "title": "Vertical Center Sigma"
             }
           }
         ],
@@ -787,13 +828,13 @@
             }
           },
           {
-            "description": "Strength of the bbox vertical-center bonus. 0 ranks by area alone; 1 gives up to a 2x area multiplier at half the image height. Horizontal position does not affect priority.",
+            "description": "Strength of the bbox vertical-center bonus. 0 disables this bonus; 1 gives up to a 2x area multiplier at half the image height. Other optional priors are controlled separately.",
             "in": "query",
             "name": "vertical_center_weight",
             "required": false,
             "schema": {
               "default": 1.0,
-              "description": "Strength of the bbox vertical-center bonus. 0 ranks by area alone; 1 gives up to a 2x area multiplier at half the image height. Horizontal position does not affect priority.",
+              "description": "Strength of the bbox vertical-center bonus. 0 disables this bonus; 1 gives up to a 2x area multiplier at half the image height. Other optional priors are controlled separately.",
               "examples": [
                 1.0
               ],
@@ -801,6 +842,47 @@
               "minimum": 0.0,
               "title": "Vertical Center Weight",
               "type": "number"
+            }
+          },
+          {
+            "description": "Optional bonus for bbox centers near the panorama midpoint or horizontal seam. 0 disables it; 1 adds up to a 2x multiplier. Use only for captures with known center/seam alignment; arbitrary panorama yaw changes this priority.",
+            "in": "query",
+            "name": "horizontal_center_weight",
+            "required": false,
+            "schema": {
+              "default": 0.0,
+              "description": "Optional bonus for bbox centers near the panorama midpoint or horizontal seam. 0 disables it; 1 adds up to a 2x multiplier. Use only for captures with known center/seam alignment; arbitrary panorama yaw changes this priority.",
+              "examples": [
+                0.0,
+                1.0
+              ],
+              "maximum": 4.0,
+              "minimum": 0.0,
+              "title": "Horizontal Center Weight",
+              "type": "number"
+            }
+          },
+          {
+            "description": "Optional Gaussian vertical-center prior, expressed as a fraction of image height. Omit to preserve existing ranking. Smaller values favor a narrower band around mid-height. Intended for level raw exterior panoramas, not perspective previews or interior/detail shots. 0.035 is an experimental setting validated on one capture.",
+            "in": "query",
+            "name": "vertical_center_sigma",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maximum": 0.5,
+                  "minimum": 0.01,
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Optional Gaussian vertical-center prior, expressed as a fraction of image height. Omit to preserve existing ranking. Smaller values favor a narrower band around mid-height. Intended for level raw exterior panoramas, not perspective previews or interior/detail shots. 0.035 is an experimental setting validated on one capture.",
+              "examples": [
+                0.035
+              ],
+              "title": "Vertical Center Sigma"
             }
           }
         ],

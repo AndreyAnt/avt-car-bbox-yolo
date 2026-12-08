@@ -1,8 +1,10 @@
 import unittest
 
 from car_detection_logic import (
+    _bbox_metrics,
     _candidate_payload,
     _find_seam_edge_candidates,
+    _main_car_score,
     _pick_main_car_xyxy,
     _rank_car_candidates_xyxy,
     _select_verified_rolled_candidate,
@@ -109,7 +111,112 @@ class CarRankingTests(unittest.TestCase):
         self.assertEqual(_rank_car_candidates_xyxy([[0, 0, 100, 200]], [0.8], IMG_W, 0), [(0, 0.0)])
 
 
+class OptionalPositionPriorTests(unittest.TestCase):
+    def test_disabled_priors_preserve_legacy_score_exactly(self):
+        for bbox in ([0, 650, 600, 850], [1700, 400, 300, 600], [400, -200, 650, 333]):
+            metrics = _bbox_metrics(*bbox, IMG_W, IMG_H)
+            distance = max(0., min(1., abs(2. * metrics["center_xy"][1] / IMG_H - 1.)))
+            expected = float(metrics["area"]) * (1. + 1.7 * (1. - distance))
+            with self.subTest(bbox=bbox):
+                self.assertEqual(_main_car_score(metrics, IMG_H, 1.7), expected)
+                self.assertEqual(_main_car_score(
+                    metrics, IMG_H, 1.7, img_w=IMG_W,
+                    horizontal_center_weight=0., vertical_center_sigma=None,
+                ), expected)
+
+    def test_horizontal_center_and_seam_receive_equal_bounded_bonus(self):
+        boxes = [[950, 450, 1050, 550], [1950, 450, 50, 550],
+                 [450, 450, 550, 550], [1450, 450, 1550, 550]]
+        ranked = dict(_rank_car_candidates_xyxy(
+            boxes, [0.8] * 4, IMG_W, IMG_H, horizontal_center_weight=1.,
+        ))
+        self.assertEqual(ranked, {0: 40000., 1: 40000., 2: 20000., 3: 20000.})
+
+    def test_horizontal_prior_preserves_half_turn_and_reflection(self):
+        boxes = [[75, 400, 275, 600], [900, 400, 1200, 600], [1800, 400, 100, 600]]
+        kwargs = {"horizontal_center_weight": 1., "vertical_center_sigma": .035}
+        expected = _rank_car_candidates_xyxy(boxes, [0.8] * 3, IMG_W, IMG_H, **kwargs)
+        variants = [
+            [[(x1 + SHIFT) % IMG_W, y1, (x2 + SHIFT) % IMG_W, y2] for x1, y1, x2, y2 in boxes],
+            [[(IMG_W - x2) % IMG_W, y1, (IMG_W - x1) % IMG_W, y2] for x1, y1, x2, y2 in boxes],
+        ]
+        for variant in variants:
+            actual = _rank_car_candidates_xyxy(variant, [0.8] * 3, IMG_W, IMG_H, **kwargs)
+            self.assertEqual([i for i, _ in actual], [i for i, _ in expected])
+            for (_, actual_score), (_, expected_score) in zip(actual, expected):
+                self.assertAlmostEqual(actual_score, expected_score)
+
+    def test_gaussian_can_reject_large_foreground_vehicle(self):
+        boxes = [[0, 650, 1200, 850], [700, 430, 1200, 630]]
+        self.assertEqual(_pick_main_car_xyxy(boxes, [0.9, 0.7], IMG_W, IMG_H)[0], 0)
+        self.assertEqual(_pick_main_car_xyxy(
+            boxes, [0.9, 0.7], IMG_W, IMG_H, vertical_center_sigma=.035,
+        )[0], 1)
+
+    def test_gaussian_is_symmetric_and_has_no_bbox_height_bonus(self):
+        boxes = [[400, 400, 600, 500], [400, 500, 600, 600], [300, 425, 700, 475]]
+        ranked = _rank_car_candidates_xyxy(
+            boxes, [0.8] * 3, IMG_W, IMG_H, vertical_center_sigma=.05,
+        )
+        for _, score in ranked:
+            self.assertAlmostEqual(score, ranked[0][1])
+
+    def test_optional_priors_scale_with_image_resolution(self):
+        boxes = [[0, 650, 1200, 850], [700, 430, 1200, 630]]
+        kwargs = {"horizontal_center_weight": 1., "vertical_center_sigma": .035}
+        expected = _rank_car_candidates_xyxy(boxes, [0.9, 0.7], IMG_W, IMG_H, **kwargs)
+        for scale in (.5, 2., 4.):
+            actual = _rank_car_candidates_xyxy(
+                [[v * scale for v in box] for box in boxes], [0.9, 0.7],
+                int(IMG_W * scale), int(IMG_H * scale), **kwargs,
+            )
+            self.assertEqual([i for i, _ in actual], [i for i, _ in expected])
+            for (_, score), (_, original) in zip(actual, expected):
+                self.assertAlmostEqual(score / scale ** 2, original)
+
+    def test_invalid_gaussian_width_is_rejected(self):
+        metrics = _bbox_metrics(400, 400, 600, 600, IMG_W, IMG_H)
+        for sigma in (0., -.05, float("inf"), float("nan")):
+            with self.subTest(sigma=sigma), self.assertRaises(ValueError):
+                _main_car_score(metrics, IMG_H, 1., vertical_center_sigma=sigma)
+
+    def test_extremely_narrow_gaussian_does_not_overflow(self):
+        metrics = _bbox_metrics(400, 450, 600, 650, IMG_W, IMG_H)
+        self.assertEqual(_main_car_score(metrics, IMG_H, 1., vertical_center_sigma=1e-300), 0.)
+
+
 class SeamRankingTests(unittest.TestCase):
+    def test_odd_width_horizontal_prior_uses_mapped_original_center(self):
+        width, shift = 2001, 1000
+        main = _candidate_payload(1, 0, [950.5, 450, 1050.5, 550], .8, 0., width, IMG_H)
+        edge = _candidate_payload(1, 0, [0, 450, 50, 550], .8, 0., width, IMG_H)
+        # A mapped seam center of 0 becomes 1000 after rolling, not width / 2.
+        rolled = _candidate_payload(1, 0, [950, 450, 1050, 550], .9, 0., width, IMG_H)
+        verified = _select_verified_rolled_candidate(
+            [rolled], [edge], width, IMG_H, shift, main_candidate=main,
+            horizontal_center_weight=1., vertical_center_sigma=.035,
+        )
+        self.assertIsNotNone(verified)
+        self.assertEqual(verified["bbox_xyxy"], [1951., 450., 50., 550.])
+
+    def test_panorama_b3_large_rolled_neighbor_cannot_override_target_with_priors(self):
+        width, height = 15520, 7760
+        # Cached 1280 inference on raw Santa Fe b3: large neighboring seam car
+        # originally overrode the smaller intended vehicle near the horizon.
+        main = _candidate_payload(1, 0, [6225.27001953125, 3578.060791015625, 9288.9931640625, 4841.9765625],
+                                  .891091525554657, 0., width, height)
+        edge = _candidate_payload(1, 1, [12197.3818359375, 3486.364501953125, 15297.5400390625, 5433.05322265625],
+                                  .4569009840488434, 0., width, height)
+        rolled = _candidate_payload(1, 3, [4408.50830078125, 3472.2333984375, 11602.5576171875, 5487.1103515625],
+                                    .3501618504524231, 0., width, height)
+        self.assertIsNotNone(_select_verified_rolled_candidate(
+            [rolled], [edge], width, height, width // 2, main_candidate=main,
+        ))
+        self.assertIsNone(_select_verified_rolled_candidate(
+            [rolled], [edge], width, height, width // 2, main_candidate=main,
+            horizontal_center_weight=1., vertical_center_sigma=.035,
+        ))
+
     def test_verified_foreground_car_cannot_override_higher_priority_main_car(self):
         main = _candidate([700, 400, 1200, 600])
         rolled = _rolled_candidate([1700, 650, 300, 850])
@@ -206,12 +313,13 @@ class SeamRankingTests(unittest.TestCase):
                     self.assertIsNone(verified)
 
     def test_high_priority_seam_car_still_requires_matching_edge_evidence(self):
-        verified = _select_verified_rolled_candidate(
-            [_rolled_candidate([1500, 200, 500, 600])], [_candidate([0, 700, 300, 900])],
-            IMG_W, IMG_H, SHIFT,
-        )
-
-        self.assertIsNone(verified)
+        for options in ({}, {"horizontal_center_weight": 1., "vertical_center_sigma": .035}):
+            with self.subTest(options=options):
+                verified = _select_verified_rolled_candidate(
+                    [_rolled_candidate([1500, 200, 500, 600])], [_candidate([0, 700, 300, 900])],
+                    IMG_W, IMG_H, SHIFT, **options,
+                )
+                self.assertIsNone(verified)
 
 
 if __name__ == "__main__":

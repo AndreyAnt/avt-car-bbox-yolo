@@ -1,3 +1,4 @@
+import math
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 
@@ -75,18 +76,39 @@ def _main_car_score(
     metrics: Dict[str, Any],
     img_h: int,
     vertical_center_weight: float,
+    *,
+    img_w: Optional[int] = None,
+    horizontal_center_weight: float = 0.0,
+    vertical_center_sigma: Optional[float] = None,
 ) -> float:
-    """Combine visible area with a bounded bonus for vertical centering.
+    """Combine visible area with optional position priors.
 
     At the image mid-height the area multiplier is `1 + vertical_center_weight`;
-    it decreases linearly toward 1 at the top and bottom. Horizontal position is
-    deliberately ignored so panorama yaw and seam wrapping cannot affect priority.
-    A weight of zero restores area-only ranking.
+    it decreases linearly toward 1 at the top and bottom. The optional Gaussian
+    attenuates scores away from mid-height, with sigma measured as a fraction of
+    image height. The optional horizontal bonus peaks equally at the image center
+    and panorama seam, falling to zero at quarter-width positions. It requires
+    coordinates in the original image, including a circular center for wrapped
+    boxes. Both extra priors are disabled by default. With all priors disabled,
+    a vertical weight of zero restores area-only ranking.
     """
     if img_h <= 0:
         return 0.0
     center_distance = _clamp(abs(2.0 * metrics["center_xy"][1] / img_h - 1.0), 0.0, 1.0)
-    return float(metrics["area"]) * (1.0 + vertical_center_weight * (1.0 - center_distance))
+    score = float(metrics["area"]) * (1.0 + vertical_center_weight * (1.0 - center_distance))
+    if vertical_center_sigma is not None:
+        if not math.isfinite(vertical_center_sigma) or vertical_center_sigma <= 0.0:
+            raise ValueError("vertical_center_sigma must be finite and positive")
+        offset = (metrics["center_xy"][1] / img_h - 0.5) / vertical_center_sigma
+        score *= math.exp(-0.5 * offset * offset)
+    if horizontal_center_weight != 0.0:
+        if img_w is None or img_w <= 0:
+            raise ValueError("Positive img_w is required for horizontal centering")
+        center_x = (metrics["center_xy"][0] / img_w) % 1.0
+        distance = min(center_x, abs(center_x - 0.5), 1.0 - center_x)
+        bonus = _clamp(1.0 - 4.0 * distance, 0.0, 1.0)
+        score *= 1.0 + horizontal_center_weight * bonus
+    return score
 
 
 def _rank_car_candidates_xyxy(
@@ -95,6 +117,9 @@ def _rank_car_candidates_xyxy(
     img_w: int,
     img_h: int,
     vertical_center_weight: float = DEFAULT_VERTICAL_CENTER_WEIGHT,
+    *,
+    horizontal_center_weight: float = 0.0,
+    vertical_center_sigma: Optional[float] = None,
 ) -> List[Tuple[int, float]]:
     """Rank YOLO car detections by likely main-car priority.
 
@@ -102,7 +127,8 @@ def _rank_car_candidates_xyxy(
     plus the source image size used to measure wrapped and non-wrapped box area.
 
     Returns `(box_index, priority_score)` pairs sorted descending. Visible area
-    receives a bounded vertical-center bonus; confidence only breaks score ties.
+    receives a bounded vertical-center bonus and any explicitly enabled position
+    priors; confidence only breaks score ties.
     """
     ranked = []
     for i, (x1, y1, x2, y2) in enumerate(boxes_xyxy):
@@ -114,7 +140,11 @@ def _rank_car_candidates_xyxy(
             img_w,
             img_h,
         )
-        ranked.append((i, _main_car_score(metrics, img_h, vertical_center_weight)))
+        ranked.append((i, _main_car_score(
+            metrics, img_h, vertical_center_weight, img_w=img_w,
+            horizontal_center_weight=horizontal_center_weight,
+            vertical_center_sigma=vertical_center_sigma,
+        )))
 
     return sorted(
         ranked,
@@ -129,13 +159,20 @@ def _pick_main_car_xyxy(
     img_w: int,
     img_h: int,
     vertical_center_weight: float = DEFAULT_VERTICAL_CENTER_WEIGHT,
+    *,
+    horizontal_center_weight: float = 0.0,
+    vertical_center_sigma: Optional[float] = None,
 ) -> Tuple[int, float]:
     """Return the top-ranked car index and its confidence.
 
     Inputs match `_rank_car_candidates_xyxy`. The output is the selected index
     into the original YOLO box array and that box's confidence value.
     """
-    ranked = _rank_car_candidates_xyxy(boxes_xyxy, confs, img_w, img_h, vertical_center_weight)
+    ranked = _rank_car_candidates_xyxy(
+        boxes_xyxy, confs, img_w, img_h, vertical_center_weight,
+        horizontal_center_weight=horizontal_center_weight,
+        vertical_center_sigma=vertical_center_sigma,
+    )
     best_i = ranked[0][0]
     return best_i, float(confs[best_i])
 
@@ -349,6 +386,8 @@ def _select_verified_rolled_candidate(
     *,
     main_candidate: Optional[Dict[str, Any]] = None,
     vertical_center_weight: float = DEFAULT_VERTICAL_CENTER_WEIGHT,
+    horizontal_center_weight: float = 0.0,
+    vertical_center_sigma: Optional[float] = None,
 ) -> Optional[Dict[str, Any]]:
     """Pick the best rolled-pass detection that confirms a seam-wrapped car.
 
@@ -356,7 +395,8 @@ def _select_verified_rolled_candidate(
     seam-edge candidates, source image size, and the horizontal roll shift. Each
     rolled bbox is mapped back to original coordinates, kept only if it becomes
     `wraps_x=True`, then checked against the first-pass edge candidates. Verified
-    cars compete using the same area and vertical-center score as the first pass.
+    cars compete using the same area and position score as the first pass, always
+    evaluated in original image coordinates.
     When supplied, `main_candidate` is the best first-pass car and is replaced
     only by a verified car with a higher score (or confidence on a score tie).
 
@@ -370,7 +410,11 @@ def _select_verified_rolled_candidate(
     if main_candidate is not None:
         main_metrics = _bbox_metrics(*main_candidate["bbox_xyxy"], img_w, img_h)
         best_score = (
-            _main_car_score(main_metrics, img_h, vertical_center_weight),
+            _main_car_score(
+                main_metrics, img_h, vertical_center_weight, img_w=img_w,
+                horizontal_center_weight=horizontal_center_weight,
+                vertical_center_sigma=vertical_center_sigma,
+            ),
             float(main_candidate["confidence"]),
         )
 
@@ -394,7 +438,11 @@ def _select_verified_rolled_candidate(
             continue
 
         score = (
-            _main_car_score(mapped_metrics, img_h, vertical_center_weight),
+            _main_car_score(
+                mapped_metrics, img_h, vertical_center_weight, img_w=img_w,
+                horizontal_center_weight=horizontal_center_weight,
+                vertical_center_sigma=vertical_center_sigma,
+            ),
             float(rolled_candidate["confidence"]),
         )
         if best_score is None or score > best_score:

@@ -22,13 +22,24 @@ from car_detection_logic import (
 # Choose speed vs accuracy:
 # - yolov8n.pt: fastest
 # - yolov8s.pt: still fast, better accuracy
-APP_VERSION = "0.1.18"
+APP_VERSION = "0.1.19"
 MODEL_PATH = "yolov8n.pt"
 MAX_BATCH_FILES = 100
 VERTICAL_CENTER_WEIGHT_DESCRIPTION = (
-    "Strength of the bbox vertical-center bonus. 0 ranks by area alone; "
+    "Strength of the bbox vertical-center bonus. 0 disables this bonus; "
     "1 gives up to a 2x area multiplier at half the image height. "
-    "Horizontal position does not affect priority."
+    "Other optional priors are controlled separately."
+)
+HORIZONTAL_CENTER_WEIGHT_DESCRIPTION = (
+    "Optional bonus for bbox centers near the panorama midpoint or horizontal seam. "
+    "0 disables it; 1 adds up to a 2x multiplier. Use only for captures with known "
+    "center/seam alignment; arbitrary panorama yaw changes this priority."
+)
+VERTICAL_CENTER_SIGMA_DESCRIPTION = (
+    "Optional Gaussian vertical-center prior, expressed as a fraction of image height. "
+    "Omit to preserve existing ranking. Smaller values favor a narrower band around "
+    "mid-height. Intended for level raw exterior panoramas, not perspective previews "
+    "or interior/detail shots. 0.035 is an experimental setting validated on one capture."
 )
 
 app = FastAPI(
@@ -122,6 +133,8 @@ class DetectionOptions(BaseModel):
                     "draw_suggestions": False,
                     "roll_verify": True,
                     "vertical_center_weight": DEFAULT_VERTICAL_CENTER_WEIGHT,
+                    "horizontal_center_weight": 0.0,
+                    "vertical_center_sigma": None,
                 }
             ]
         }
@@ -180,6 +193,14 @@ class DetectionOptions(BaseModel):
         description=VERTICAL_CENTER_WEIGHT_DESCRIPTION,
         examples=[DEFAULT_VERTICAL_CENTER_WEIGHT],
     )
+    horizontal_center_weight: float = Field(
+        0.0, ge=0.0, le=4.0,
+        description=HORIZONTAL_CENTER_WEIGHT_DESCRIPTION, examples=[0.0, 1.0],
+    )
+    vertical_center_sigma: Optional[float] = Field(
+        None, ge=0.01, le=0.5,
+        description=VERTICAL_CENTER_SIGMA_DESCRIPTION, examples=[0.035],
+    )
 
 
 class BatchDetectionOptions(DetectionOptions):
@@ -196,6 +217,8 @@ class BatchDetectionOptions(DetectionOptions):
                     "draw_suggestions": False,
                     "roll_verify": True,
                     "vertical_center_weight": DEFAULT_VERTICAL_CENTER_WEIGHT,
+                    "horizontal_center_weight": 0.0,
+                    "vertical_center_sigma": None,
                 }
             ]
         }
@@ -344,6 +367,8 @@ def _result_to_payload(
     img_w: int,
     img_h: int,
     vertical_center_weight: float = DEFAULT_VERTICAL_CENTER_WEIGHT,
+    horizontal_center_weight: float = 0.0,
+    vertical_center_sigma: Optional[float] = None,
 ) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
     if result.boxes is None or len(result.boxes) == 0:
         return {"bbox_xyxy": None, "confidence": None, "wraps_x": False}, []
@@ -352,7 +377,10 @@ def _result_to_payload(
     confs = result.boxes.conf.cpu().numpy()
     class_ids = result.boxes.cls.cpu().numpy()
 
-    ranked = _rank_car_candidates_xyxy(xyxy, confs, img_w, img_h, vertical_center_weight)
+    ranked = _rank_car_candidates_xyxy(
+        xyxy, confs, img_w, img_h, vertical_center_weight,
+        horizontal_center_weight=horizontal_center_weight, vertical_center_sigma=vertical_center_sigma,
+    )
     i = ranked[0][0]
     best_conf = float(confs[i])
     x1, y1, x2, y2 = map(float, xyxy[i])
@@ -399,6 +427,8 @@ def _rolled_verify_payload(
     imgsz: int,
     max_det: int,
     vertical_center_weight: float = DEFAULT_VERTICAL_CENTER_WEIGHT,
+    horizontal_center_weight: float = 0.0,
+    vertical_center_sigma: Optional[float] = None,
 ) -> Optional[Dict[str, Any]]:
     edge_candidates = _find_seam_edge_candidates(candidates, img_w, img_h)
     if not edge_candidates:
@@ -407,7 +437,10 @@ def _rolled_verify_payload(
     shift = img_w // 2
     rolled_img = np.roll(img_array, shift=shift, axis=1)
     rolled_result = _predict_car_result(rolled_img, conf, imgsz, max_det)
-    _, rolled_candidates = _result_to_payload(rolled_result, img_w, img_h, vertical_center_weight)
+    _, rolled_candidates = _result_to_payload(
+        rolled_result, img_w, img_h, vertical_center_weight,
+        horizontal_center_weight=horizontal_center_weight, vertical_center_sigma=vertical_center_sigma,
+    )
     if not rolled_candidates:
         return None
 
@@ -419,6 +452,8 @@ def _rolled_verify_payload(
         shift,
         main_candidate=candidates[0],
         vertical_center_weight=vertical_center_weight,
+        horizontal_center_weight=horizontal_center_weight,
+        vertical_center_sigma=vertical_center_sigma,
     )
 
 
@@ -517,6 +552,14 @@ def _detection_options(
         description=VERTICAL_CENTER_WEIGHT_DESCRIPTION,
         examples=[DEFAULT_VERTICAL_CENTER_WEIGHT],
     ),
+    horizontal_center_weight: float = Query(
+        0.0, ge=0.0, le=4.0,
+        description=HORIZONTAL_CENTER_WEIGHT_DESCRIPTION, examples=[0.0, 1.0],
+    ),
+    vertical_center_sigma: Optional[float] = Query(
+        None, ge=0.01, le=0.5,
+        description=VERTICAL_CENTER_SIGMA_DESCRIPTION, examples=[0.035],
+    ),
 ) -> DetectionOptions:
     return DetectionOptions(
         conf=conf,
@@ -527,6 +570,8 @@ def _detection_options(
         draw_suggestions=draw_suggestions,
         roll_verify=roll_verify,
         vertical_center_weight=vertical_center_weight,
+        horizontal_center_weight=horizontal_center_weight,
+        vertical_center_sigma=vertical_center_sigma,
     )
 
 
@@ -591,6 +636,14 @@ def _batch_detection_options(
         description=VERTICAL_CENTER_WEIGHT_DESCRIPTION,
         examples=[DEFAULT_VERTICAL_CENTER_WEIGHT],
     ),
+    horizontal_center_weight: float = Query(
+        0.0, ge=0.0, le=4.0,
+        description=HORIZONTAL_CENTER_WEIGHT_DESCRIPTION, examples=[0.0, 1.0],
+    ),
+    vertical_center_sigma: Optional[float] = Query(
+        None, ge=0.01, le=0.5,
+        description=VERTICAL_CENTER_SIGMA_DESCRIPTION, examples=[0.035],
+    ),
 ) -> BatchDetectionOptions:
     return BatchDetectionOptions(
         conf=conf,
@@ -602,6 +655,8 @@ def _batch_detection_options(
         draw_suggestions=draw_suggestions,
         roll_verify=roll_verify,
         vertical_center_weight=vertical_center_weight,
+        horizontal_center_weight=horizontal_center_weight,
+        vertical_center_sigma=vertical_center_sigma,
     )
 
 
@@ -666,8 +721,13 @@ def _build_detection_response(
     imgsz: int,
     max_det: int,
     vertical_center_weight: float = DEFAULT_VERTICAL_CENTER_WEIGHT,
+    horizontal_center_weight: float = 0.0,
+    vertical_center_sigma: Optional[float] = None,
 ):
-    detection_payload, candidates = _result_to_payload(result, img_w, img_h, vertical_center_weight)
+    detection_payload, candidates = _result_to_payload(
+        result, img_w, img_h, vertical_center_weight,
+        horizontal_center_weight=horizontal_center_weight, vertical_center_sigma=vertical_center_sigma,
+    )
     if roll_verify:
         verified_payload = _rolled_verify_payload(
             img_array,
@@ -678,6 +738,8 @@ def _build_detection_response(
             imgsz,
             max_det,
             vertical_center_weight,
+            horizontal_center_weight=horizontal_center_weight,
+            vertical_center_sigma=vertical_center_sigma,
         )
         if verified_payload is not None:
             detection_payload = verified_payload
@@ -761,6 +823,8 @@ async def detect(
         options.imgsz,
         options.max_det,
         options.vertical_center_weight,
+        horizontal_center_weight=options.horizontal_center_weight,
+        vertical_center_sigma=options.vertical_center_sigma,
     )
 
 
@@ -861,6 +925,8 @@ async def detect_batch(
                 options.imgsz,
                 options.max_det,
                 options.vertical_center_weight,
+                horizontal_center_weight=options.horizontal_center_weight,
+                vertical_center_sigma=options.vertical_center_sigma,
             )
 
     return {"count": len(responses), "items": responses}
