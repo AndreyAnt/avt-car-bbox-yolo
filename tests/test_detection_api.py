@@ -51,6 +51,7 @@ class DetectionAPITests(unittest.TestCase):
         self.assertEqual(predict.call_count, len(predictions))
         for call in predict.call_args_list:
             self.assertEqual(call.kwargs["classes"], [2, 5, 7])
+            self.assertEqual(call.kwargs["imgsz"], params.get("imgsz", 1280))
         payload = response.json()
         return payload["items"][0] if endpoint == "/detect-batch" else payload
 
@@ -61,7 +62,10 @@ class DetectionAPITests(unittest.TestCase):
         for endpoint in ("/detect", "/detect-batch"):
             for weight, expected in ((None, centered), (0, foreground), (4, centered)):
                 with self.subTest(endpoint=endpoint, weight=weight):
-                    params = {"roll_verify": "false"}
+                    # Broaden the Gaussian and disable X so the bounded Y
+                    # weight can change the winner independently of raw defaults.
+                    params = {"roll_verify": "false", "horizontal_center_weight": 0,
+                              "vertical_center_sigma": 0.5}
                     if weight is not None:
                         params["vertical_center_weight"] = weight
                     payload = self._post(endpoint, [[_result([foreground, centered])]], params)
@@ -80,7 +84,8 @@ class DetectionAPITests(unittest.TestCase):
                 with self.subTest(endpoint=endpoint, weight=weight):
                     payload = self._post(
                         endpoint, [[_result([main, edge])], [_result([rolled_bbox])]],
-                        {"vertical_center_weight": weight},
+                        {"vertical_center_weight": weight, "horizontal_center_weight": 0,
+                         "vertical_center_sigma": 0.5},
                     )
                     self.assertEqual(payload["bbox_xyxy"], expected)
                     self.assertEqual(payload["wraps_x"], weight == 0)
@@ -106,7 +111,8 @@ class DetectionAPITests(unittest.TestCase):
                 with patch.object(self.service.model, "predict", side_effect=[results[:2], results[2:]]) as predict:
                     response = self.client.post(
                         "/detect-batch",
-                        params={"vertical_center_weight": weight, "roll_verify": "false", "chunk_size": 2},
+                        params={"vertical_center_weight": weight, "roll_verify": "false", "chunk_size": 2,
+                                "horizontal_center_weight": 0, "vertical_center_sigma": 0.5},
                         files=[("files", (f"parking-{i}.png", self.image_bytes, "image/png")) for i in range(3)],
                     )
                 self.assertEqual(response.status_code, 200, response.text)
@@ -136,16 +142,44 @@ class DetectionAPITests(unittest.TestCase):
                     self.assertEqual(response.status_code, 422, response.text)
                     predict.assert_not_called()
 
-    def test_panorama_priors_are_opt_in_on_both_endpoints(self):
+    def test_raw_defaults_match_explicit_preset_on_both_endpoints(self):
+        quarter = [200, 400, 800, 600]
+        center = [750, 400, 1250, 600]
+        foreground = [500, 500, 1500, 800]
+        raw_preset = {"imgsz": 1280, "horizontal_center_weight": 1,
+                      "vertical_center_sigma": 0.035}
+        for endpoint in ("/detect", "/detect-batch"):
+            with self.subTest(endpoint=endpoint):
+                implicit = self._post(endpoint, [[_result([quarter, center, foreground])]], {})
+                explicit = self._post(endpoint, [[_result([quarter, center, foreground])]], raw_preset)
+                self.assertEqual(implicit, explicit)
+                self.assertEqual(implicit["bbox_xyxy"], center)
+
+    def test_raw_defaults_match_explicit_preset_during_seam_verification(self):
+        main = [200, 400, 800, 600]
+        edge = [0, 400, 200, 600]
+        rolled = [800, 400, 1200, 600]
+        for endpoint in ("/detect", "/detect-batch"):
+            with self.subTest(endpoint=endpoint):
+                implicit = self._post(endpoint, [[_result([main, edge])], [_result([rolled])]], {})
+                explicit = self._post(
+                    endpoint, [[_result([main, edge])], [_result([rolled])]],
+                    {"imgsz": 1280, "horizontal_center_weight": 1, "vertical_center_sigma": 0.035},
+                )
+                self.assertEqual(implicit, explicit)
+                self.assertEqual(implicit["bbox_xyxy"], [1800, 400, 200, 600])
+                self.assertTrue(implicit["wraps_x"])
+
+    def test_panorama_defaults_can_be_overridden_on_both_endpoints(self):
         quarter = [200, 400, 800, 600]
         center = [750, 400, 1250, 600]
         foreground = [500, 500, 1500, 800]
         for endpoint in ("/detect", "/detect-batch"):
             for params, boxes, expected in (
-                ({}, [quarter, center], quarter),
-                ({"horizontal_center_weight": 1}, [quarter, center], center),
-                ({}, [foreground, center], foreground),
-                ({"vertical_center_sigma": 0.035}, [foreground, center], center),
+                ({}, [quarter, center], center),
+                ({"horizontal_center_weight": 0, "imgsz": 640}, [quarter, center], quarter),
+                ({}, [foreground, center], center),
+                ({"vertical_center_sigma": 0.5, "imgsz": 960}, [foreground, center], foreground),
             ):
                 with self.subTest(endpoint=endpoint, params=params):
                     payload = self._post(endpoint, [[_result(boxes)]], {"roll_verify": "false", **params})
@@ -154,17 +188,17 @@ class DetectionAPITests(unittest.TestCase):
     def test_panorama_priors_apply_to_verified_seam_comparison(self):
         for endpoint in ("/detect", "/detect-batch"):
             for params, main, edge, rolled, expected in (
-                ({"horizontal_center_weight": 1}, [200, 400, 800, 600],
-                 [0, 400, 200, 600], [800, 400, 1200, 600], [1800, 400, 200, 600]),
-                ({"vertical_center_sigma": 0.035}, [700, 400, 1200, 600],
-                 [0, 550, 500, 850], [500, 550, 1500, 850], [700, 400, 1200, 600]),
+                ({"horizontal_center_weight": 0, "imgsz": 640}, [200, 400, 800, 600],
+                 [0, 400, 200, 600], [800, 400, 1200, 600], [200, 400, 800, 600]),
+                ({"vertical_center_sigma": 0.5, "imgsz": 960}, [700, 400, 1200, 600],
+                 [0, 550, 500, 850], [500, 550, 1500, 850], [1500, 550, 500, 850]),
             ):
                 with self.subTest(endpoint=endpoint, params=params):
                     payload = self._post(endpoint, [[_result([main, edge])], [_result([rolled])]], params)
                     self.assertEqual(payload["bbox_xyxy"], expected)
                     self.assertEqual(payload["wraps_x"], expected[2] < expected[0])
 
-    def test_batch_forwards_both_panorama_priors_across_chunks(self):
+    def test_batch_applies_raw_defaults_to_every_image_across_chunks(self):
         quarter = [200, 400, 800, 600]
         center = [750, 400, 1250, 600]
         foreground = [500, 500, 1500, 800]
@@ -172,8 +206,7 @@ class DetectionAPITests(unittest.TestCase):
         with patch.object(self.service.model, "predict", side_effect=[predictions[:2], predictions[2:]]):
             response = self.client.post(
                 "/detect-batch",
-                params={"horizontal_center_weight": 1, "vertical_center_sigma": 0.035,
-                        "roll_verify": "false", "chunk_size": 2},
+                params={"roll_verify": "false", "chunk_size": 2},
                 files=[("files", (f"pano-{i}.png", self.image_bytes, "image/png")) for i in range(3)],
             )
         self.assertEqual(response.status_code, 200, response.text)
@@ -240,12 +273,24 @@ class DetectionAPITests(unittest.TestCase):
         self.assertEqual(response.json()["vehicle_class_ids"], [2, 5, 7])
         self.assertEqual(response.json()["car_class_ids"], [2, 5, 7])
 
-    def test_warm_up_uses_all_supported_vehicle_classes(self):
+    def test_openapi_and_python_options_expose_raw_defaults(self):
+        expected = {"imgsz": 1280, "horizontal_center_weight": 1.0, "vertical_center_sigma": 0.035}
+        for options_class in (self.service.DetectionOptions, self.service.BatchDetectionOptions):
+            options = options_class().model_dump()
+            self.assertEqual({name: options[name] for name in expected}, expected)
+        schema = self.client.get("/openapi.json").json()
+        for endpoint in ("/detect", "/detect-batch"):
+            parameters = {p["name"]: p["schema"] for p in schema["paths"][endpoint]["post"]["parameters"]}
+            self.assertEqual({name: parameters[name]["default"] for name in expected}, expected)
+
+    def test_warm_up_uses_raw_inference_size_and_all_supported_vehicle_classes(self):
         was_ready = self.service.app.state.model_ready
         try:
             with patch.object(self.service.model, "predict") as predict:
                 self.service.warm_up_model()
             self.assertEqual(predict.call_args.kwargs["classes"], [2, 5, 7])
+            self.assertEqual(predict.call_args.kwargs["imgsz"], 1280)
+            self.assertEqual(predict.call_args.kwargs["source"].shape, (1280, 1280, 3))
         finally:
             self.service.app.state.model_ready = was_ready
 

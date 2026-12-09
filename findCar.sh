@@ -44,11 +44,11 @@ ping_max_time=${RUNPOD_PING_MAX_TIME_SECONDS:-10}
 candidate_limit=${RUNPOD_CANDIDATE_LIMIT:-10}
 draw_suggestions=${RUNPOD_DRAW_SUGGESTIONS:-false}
 max_det=${RUNPOD_MAX_DET:-300}
-imgsz=${RUNPOD_IMGSZ:-640}
+imgsz=${RUNPOD_IMGSZ:-1280}
 roll_verify=${RUNPOD_ROLL_VERIFY:-true}
 vertical_center_weight=${RUNPOD_VERTICAL_CENTER_WEIGHT:-1.0}
-horizontal_center_weight=${RUNPOD_HORIZONTAL_CENTER_WEIGHT:-0.0}
-vertical_center_sigma=${RUNPOD_VERTICAL_CENTER_SIGMA:-}
+horizontal_center_weight=${RUNPOD_HORIZONTAL_CENTER_WEIGHT:-1.0}
+vertical_center_sigma=${RUNPOD_VERTICAL_CENTER_SIGMA:-0.035}
 
 input_filename=${input_image:t}
 input_stem=${input_filename:r}
@@ -102,12 +102,9 @@ while true; do
 done
 
 print "Worker is ready. Sending $input_filename for detection."
-print "Detection options: candidate_limit=$candidate_limit draw_suggestions=$draw_suggestions max_det=$max_det imgsz=$imgsz roll_verify=$roll_verify vertical_center_weight=$vertical_center_weight horizontal_center_weight=$horizontal_center_weight vertical_center_sigma=${vertical_center_sigma:-disabled}"
+print "Detection options: candidate_limit=$candidate_limit draw_suggestions=$draw_suggestions max_det=$max_det imgsz=$imgsz roll_verify=$roll_verify vertical_center_weight=$vertical_center_weight horizontal_center_weight=$horizontal_center_weight vertical_center_sigma=$vertical_center_sigma"
 
-detect_url="$base_url/detect?draw_output=true&candidate_limit=$candidate_limit&draw_suggestions=$draw_suggestions&max_det=$max_det&imgsz=$imgsz&roll_verify=$roll_verify&vertical_center_weight=$vertical_center_weight&horizontal_center_weight=$horizontal_center_weight"
-if [[ -n "$vertical_center_sigma" ]]; then
-  detect_url+="&vertical_center_sigma=$vertical_center_sigma"
-fi
+detect_url="$base_url/detect?draw_output=true&candidate_limit=$candidate_limit&draw_suggestions=$draw_suggestions&max_det=$max_det&imgsz=$imgsz&roll_verify=$roll_verify&vertical_center_weight=$vertical_center_weight&horizontal_center_weight=$horizontal_center_weight&vertical_center_sigma=$vertical_center_sigma"
 
 curl_metrics=$(
   curl --http1.1 -sS -H "Expect:" \

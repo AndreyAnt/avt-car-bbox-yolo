@@ -3,6 +3,8 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 
 DEFAULT_VERTICAL_CENTER_WEIGHT = 1.0
+DEFAULT_HORIZONTAL_CENTER_WEIGHT = 1.0
+DEFAULT_VERTICAL_CENTER_SIGMA = 0.035
 VEHICLE_CLASS_NAMES = frozenset({"car", "truck", "bus", "van"})
 SEAM_EDGE_FRACTION = 0.03
 SEAM_MIN_EDGE_AREA_FRACTION = 0.004
@@ -78,19 +80,20 @@ def _main_car_score(
     vertical_center_weight: float,
     *,
     img_w: Optional[int] = None,
-    horizontal_center_weight: float = 0.0,
-    vertical_center_sigma: Optional[float] = None,
+    horizontal_center_weight: float = DEFAULT_HORIZONTAL_CENTER_WEIGHT,
+    vertical_center_sigma: Optional[float] = DEFAULT_VERTICAL_CENTER_SIGMA,
 ) -> float:
-    """Combine visible area with optional position priors.
+    """Combine visible area with configurable raw-panorama position priors.
 
     At the image mid-height the area multiplier is `1 + vertical_center_weight`;
-    it decreases linearly toward 1 at the top and bottom. The optional Gaussian
+    it decreases linearly toward 1 at the top and bottom. The Gaussian
     attenuates scores away from mid-height, with sigma measured as a fraction of
-    image height. The optional horizontal bonus peaks equally at the image center
+    image height. The horizontal bonus peaks equally at the image center
     and panorama seam, falling to zero at quarter-width positions. It requires
     coordinates in the original image, including a circular center for wrapped
-    boxes. Both extra priors are disabled by default. With all priors disabled,
-    a vertical weight of zero restores area-only ranking.
+    boxes. Raw-panorama priors are enabled by default. Callers can explicitly
+    disable them with horizontal weight zero and sigma None; a vertical weight
+    of zero then restores area-only ranking.
     """
     if img_h <= 0:
         return 0.0
@@ -118,8 +121,8 @@ def _rank_car_candidates_xyxy(
     img_h: int,
     vertical_center_weight: float = DEFAULT_VERTICAL_CENTER_WEIGHT,
     *,
-    horizontal_center_weight: float = 0.0,
-    vertical_center_sigma: Optional[float] = None,
+    horizontal_center_weight: float = DEFAULT_HORIZONTAL_CENTER_WEIGHT,
+    vertical_center_sigma: Optional[float] = DEFAULT_VERTICAL_CENTER_SIGMA,
 ) -> List[Tuple[int, float]]:
     """Rank YOLO car detections by likely main-car priority.
 
@@ -127,7 +130,7 @@ def _rank_car_candidates_xyxy(
     plus the source image size used to measure wrapped and non-wrapped box area.
 
     Returns `(box_index, priority_score)` pairs sorted descending. Visible area
-    receives a bounded vertical-center bonus and any explicitly enabled position
+    receives a bounded vertical-center bonus and the configured position
     priors; confidence only breaks score ties.
     """
     ranked = []
@@ -160,8 +163,8 @@ def _pick_main_car_xyxy(
     img_h: int,
     vertical_center_weight: float = DEFAULT_VERTICAL_CENTER_WEIGHT,
     *,
-    horizontal_center_weight: float = 0.0,
-    vertical_center_sigma: Optional[float] = None,
+    horizontal_center_weight: float = DEFAULT_HORIZONTAL_CENTER_WEIGHT,
+    vertical_center_sigma: Optional[float] = DEFAULT_VERTICAL_CENTER_SIGMA,
 ) -> Tuple[int, float]:
     """Return the top-ranked car index and its confidence.
 
@@ -386,8 +389,8 @@ def _select_verified_rolled_candidate(
     *,
     main_candidate: Optional[Dict[str, Any]] = None,
     vertical_center_weight: float = DEFAULT_VERTICAL_CENTER_WEIGHT,
-    horizontal_center_weight: float = 0.0,
-    vertical_center_sigma: Optional[float] = None,
+    horizontal_center_weight: float = DEFAULT_HORIZONTAL_CENTER_WEIGHT,
+    vertical_center_sigma: Optional[float] = DEFAULT_VERTICAL_CENTER_SIGMA,
 ) -> Optional[Dict[str, Any]]:
     """Pick the best rolled-pass detection that confirms a seam-wrapped car.
 

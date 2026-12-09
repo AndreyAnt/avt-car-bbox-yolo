@@ -1,8 +1,9 @@
 # AVT Car Bounding Box YOLO API
 
-FastAPI service for detecting the main vehicle bounding box in regular and
-360-degree panorama photos of cars, vans and trucks. The service uses YOLO for vehicle detection,
-ranks candidates by visible area with a vertical-center bonus, and includes a
+FastAPI service for detecting the main vehicle bounding box in photos of cars,
+vans and trucks, with defaults tuned for raw exterior 360-degree panoramas.
+The service uses YOLO for vehicle detection, ranks candidates by visible area
+with vertical-center and horizontal center/seam priorities, and includes a
 roll-verification pass for cars split across the left/right edge of an
 equirectangular projection.
 
@@ -180,7 +181,7 @@ Returns model and container metadata:
 {
   "ok": true,
   "model_ready": true,
-  "app_version": "0.1.19",
+  "app_version": "0.1.20",
   "model": "yolov8n.pt",
   "vehicle_class_ids": [2, 5, 7],
   "car_class_ids": [2, 5, 7]
@@ -202,15 +203,15 @@ Useful query parameters:
 
 ```text
 conf                    YOLO confidence threshold, default 0.25
-imgsz                   YOLO inference image size, default 640
+imgsz                   YOLO inference image size, default 1280
 max_det                 Max raw detections, default 300
 candidate_limit         Max suggestion boxes to draw, default 10
 draw_output             Include base64 JPEG with selected bbox, default false
 draw_suggestions        Draw candidate boxes when draw_output=true, default false
 roll_verify             Enable panorama seam verification, default true
 vertical_center_weight  Vertical-center bonus strength, default 1.0, range 0..4
-horizontal_center_weight  Optional center/seam X bonus, default 0.0, range 0..4
-vertical_center_sigma   Optional Gaussian Y prior, omitted by default, range 0.01..0.5
+horizontal_center_weight  Center/seam X bonus, default 1.0, range 0..4
+vertical_center_sigma   Gaussian Y prior width, default 0.035, range 0.01..0.5
 ```
 
 Response:
@@ -222,7 +223,7 @@ Response:
     "w": 6080,
     "h": 3040
   },
-  "app_version": "0.1.19",
+  "app_version": "0.1.20",
   "bbox_xyxy": [
     5503.612548828125,
     1325.8834228515625,
@@ -250,7 +251,7 @@ Detect the main vehicle in multiple uploaded images.
 Example:
 
 ```bash
-curl -X POST "http://localhost:8000/detect-batch?roll_verify=true&chunk_size=8" \
+curl -X POST "http://localhost:8000/detect-batch?roll_verify=true&chunk_size=1" \
   -F "files=@examples/b01.jpg" \
   -F "files=@examples/b02.jpg"
 ```
@@ -279,9 +280,10 @@ provides it; class IDs are resolved from the model's names rather than assumed.
 Vehicle recognition still depends on the model; accepting these categories does
 not guarantee a detection for every van or truck.
 
-All categories use the same area and vertical-center ranking, including original
-inference, the panorama seam pass, batch requests and model warm-up. This also
-keeps SUVs that YOLO classifies as trucks or buses when doors or tailgates are open.
+All categories use the same area and position ranking in original inference,
+the panorama seam pass and batch requests. Model warm-up also includes all
+supported categories. This keeps SUVs that YOLO classifies as trucks or buses
+when doors or tailgates are open.
 People, motorcycles, bicycles and other categories remain excluded.
 
 `/health` reports `vehicle_class_ids`. The existing `car_class_ids` field remains
@@ -290,13 +292,13 @@ and coordinates are unchanged.
 
 ## Main-Car Priority
 
-By default, candidates are ranked using visible bbox area and the vertical
-position of the bbox center. **Horizontal position is ignored by default**
-because a 360 panorama can have any horizontal offset, including a main car
-split across the seam. Optional raw-panorama priors are described below.
+By default, candidates are ranked using visible bbox area, preference for the
+vertical midpoint, and a bonus near the horizontal midpoint or panorama seam.
+These defaults target raw exterior panoramas whose subject is expected near
+those positions. All passes use the same settings.
 
 For image height `H`, clamped bbox center `cy`, visible bbox area `A`, and
-`vertical_center_weight = w`:
+`vertical_center_weight = w`, the base score is:
 
 ```text
 vertical_center_bonus = 1 - abs(2 * cy / H - 1)
@@ -304,19 +306,19 @@ score = A * (1 + w * vertical_center_bonus)
 ```
 
 The bonus ranges from 0 at the top/bottom to 1 at half the image height. At the
-default weight of `1`, the area multiplier ranges from 1x to 2x. Area still
-matters: a tiny centered background car cannot outweigh a car more than twice
-its visible area. Confidence only breaks equal-score ties.
+default weight of `1`, this base-score multiplier ranges from 1x to 2x. The
+additional position multipliers below can change the resulting ranking further.
+Confidence only breaks equal-score ties.
 
-For example, a centered car with an area of 100,000 pixels scores 200,000. A
-larger foreground car with an area of 120,000 pixels and `cy = 0.75 * H` scores
-180,000, so the centered car wins.
+For example, a centered car with an area of 100,000 pixels has a base score of
+200,000. A larger foreground car with an area of 120,000 pixels and
+`cy = 0.75 * H` scores 180,000 before the additional position multipliers are applied.
 
 Both `/detect` and `/detect-batch` accept `vertical_center_weight` (0 through 4).
-Set it to `0` for area-only ranking when both optional priors are disabled, or
-raise it to strengthen the preference for mid-height cars. This parameter applies
-equally to original and verified seam
-detections. Disabling the bonus keeps the seam comparison fix described below.
+Set it to `0` to disable this base-score bonus, or raise it to strengthen the
+preference for mid-height cars. The horizontal and Gaussian vertical priorities
+are controlled separately. This parameter applies equally to original and
+verified seam detections.
 
 This is a geometric heuristic, not identification of a particular vehicle.
 The default weight is a starting point; tune it against labeled crowded-parking
@@ -324,15 +326,21 @@ photos, especially when the camera is tilted. The embedded Runpod fixtures
 verify seam geometry, but contain only selected bboxes, not competing detections;
 they do not measure selection accuracy on crowded parking lots.
 
-### Optional Raw-Panorama Priors
+### Raw-Panorama Defaults
 
-Version 0.1.19 adds two opt-in controls to both detection endpoints:
+Version 0.1.20 enables the raw-panorama settings by default on both detection
+endpoints: `imgsz=1280`, `horizontal_center_weight=1`, and
+`vertical_center_sigma=0.035`. These controls were introduced as opt-in settings
+in version 0.1.19. Callers no longer need to send these three query parameters;
+explicit query values still override the defaults.
 
 - `horizontal_center_weight` adds a bounded bonus near the image midpoint and
-  the horizontal seam. It defaults to `0`, preserving arbitrary-yaw behavior.
+  the horizontal seam. Its default of `1` gives up to a 2x multiplier. Set it to
+  `0` to disable horizontal-position weighting.
 - `vertical_center_sigma` adds a Gaussian preference around half the image
-  height. It is a fraction of image height and is omitted by default. Smaller
-  values penalize vertical offsets more strongly than the original bounded bonus.
+  height. Its default of `0.035` is a fraction of image height. Smaller values
+  penalize vertical offsets more strongly than the original bounded bonus.
+  Omitting the parameter uses `0.035`; it does not disable the Gaussian prior.
 
 The complete score uses the original score above and the circular bbox center
 `cx` (including wrapped boxes):
@@ -342,8 +350,7 @@ u = (cx / W) % 1
 dx = min(u, abs(u - 0.5), 1 - u)
 x_bonus = clamp(1 - 4 * dx, 0, 1)
 score *= 1 + horizontal_center_weight * x_bonus
-if vertical_center_sigma is provided:
-    score *= exp(-0.5 * ((cy / H - 0.5) / vertical_center_sigma) ** 2)
+score *= exp(-0.5 * ((cy / H - 0.5) / vertical_center_sigma) ** 2)
 ```
 
 Both original and verified seam candidates use these same controls. Verified
@@ -352,16 +359,23 @@ There is no bbox-height bonus. X weighting preserves half-turn symmetry, but
 does not preserve arbitrary horizontal rotation. It cannot distinguish a target
 at the seam from a competing vehicle exactly at the midpoint by position alone.
 
-An **experimental preset for level raw exterior panoramas** is:
+The default request for a raw exterior panorama is:
 
 ```bash
-curl -X POST "http://localhost:8000/detect?imgsz=1280&vertical_center_weight=1&horizontal_center_weight=1&vertical_center_sigma=0.035&roll_verify=true" \
+curl -X POST "http://localhost:8000/detect" \
   -F "file=@panorama.jpg"
 ```
 
-On the Santa Fe capture `1085-Pano-43`, this preset selected the intended vehicle
-in all 28 exterior views, compared with 12/28 using the default settings. The
-capture includes 43 raw 15520x7760 images: 28 exterior views, six detail views,
+Check `/health` for `app_version: "0.1.20"` after deployment. Existing clients
+that explicitly send the old values must update or remove those overrides to
+use the new defaults. The routes, multipart file fields and response coordinates
+are unchanged; `imgsz` controls inference resolution, while returned bboxes
+remain in the uploaded image's pixel coordinates.
+
+On the Santa Fe capture `1085-Pano-43`, these settings selected the intended
+vehicle in all 28 exterior views, compared with 12/28 using the previous defaults
+(`imgsz=640`, no X bonus or Gaussian Y prior). The capture includes 43 raw
+15520x7760 images: 28 exterior views, six detail views,
 and nine interiors. All 43 were exercised; the accuracy count covers exterior
 target selection only. Open tailgates/panels can still extend outside the bbox.
 At `imgsz=640`, four exterior images had no usable target detection, which a
@@ -369,20 +383,20 @@ ranking change alone cannot recover. The X bonus alone reduced selection to
 11/28; the combined Y prior and higher inference size were necessary.
 
 These parameters were calibrated and checked on this one raw capture, not on
-an independent validation set. Do not enable this preset globally for previews,
-tilted panoramas, interiors or detail views: it regressed two previously correct
-Santa Fe desktop-preview selections. Validate it on additional raw captures,
-including actual vans and trucks, before deployment. Existing defaults remain
-unchanged. For the 120-megapixel inputs, use `chunk_size=1` on `/detect-batch` to
-limit decoded-image memory usage; single and batch calls use the same scoring.
+an independent validation set. Their accuracy on additional raw captures,
+including actual vans and trucks, remains to be measured. They regressed two
+previously correct Santa Fe desktop-preview selections and are not calibrated
+for previews, tilted panoramas, interiors or detail views. For the 120-megapixel
+inputs, use `chunk_size=1` on `/detect-batch` to limit decoded-image memory usage;
+single and batch calls use the same scoring.
 
 ## Roll Verification Logic
 
 The detection flow is:
 
 1. Run YOLO on the original image.
-2. Rank car candidates by area with the vertical-center bonus. Confidence only
-   breaks exact score ties.
+2. Rank car candidates by area with the vertical and horizontal position
+   priorities. Confidence only breaks exact score ties.
 3. If a meaningful candidate touches the left or right panorama edge, roll the
    image horizontally by half its width.
 4. Run YOLO on the rolled image.
@@ -409,12 +423,11 @@ RUNPOD_BASE_URL=https://your-runpod-endpoint
 RUNPOD_CANDIDATE_LIMIT=10
 RUNPOD_DRAW_SUGGESTIONS=false
 RUNPOD_MAX_DET=300
-RUNPOD_IMGSZ=640
+RUNPOD_IMGSZ=1280
 RUNPOD_ROLL_VERIFY=true
 RUNPOD_VERTICAL_CENTER_WEIGHT=1.0
-RUNPOD_HORIZONTAL_CENTER_WEIGHT=0.0
-# Leave unset/empty to disable the optional Gaussian Y prior:
-RUNPOD_VERTICAL_CENTER_SIGMA=
+RUNPOD_HORIZONTAL_CENTER_WEIGHT=1.0
+RUNPOD_VERTICAL_CENTER_SIGMA=0.035
 RUNPOD_WARMUP_TIMEOUT_SECONDS=180
 RUNPOD_POLL_INTERVAL_SECONDS=2
 RUNPOD_PING_MAX_TIME_SECONDS=10
@@ -426,10 +439,12 @@ Run:
 zsh findCar.sh /path/to/image.jpg
 ```
 
-To evaluate the experimental raw exterior panorama preset, set
-`RUNPOD_IMGSZ=1280`, `RUNPOD_HORIZONTAL_CENTER_WEIGHT=1`, and
-`RUNPOD_VERTICAL_CENTER_SIGMA=0.035`. The receiving service must run version
-0.1.19 or later; an older service may ignore the new query parameters.
+The helper uses the raw defaults above when the corresponding environment
+variables are unset or empty. Explicit environment values override them, so
+update any existing `.env` values that still select the old settings. The API's
+matching defaults require version 0.1.20; check `/health` to verify the deployed
+version. Earlier servers may use different defaults or ignore unsupported query
+parameters.
 
 Or choose an output image path:
 
@@ -481,14 +496,14 @@ docker run --rm --gpus all -p 8000:8000 antropov/avt-car-bbox-yolo:gpu-local
 Build a release tag for the default CPU image:
 
 ```bash
-docker build -t antropov/avt-car-bbox-yolo:0.1.19 .
+docker build -t antropov/avt-car-bbox-yolo:0.1.20 .
 ```
 
 Push:
 
 ```bash
-docker push antropov/avt-car-bbox-yolo:0.1.19
-docker tag antropov/avt-car-bbox-yolo:0.1.19 antropov/avt-car-bbox-yolo:latest
+docker push antropov/avt-car-bbox-yolo:0.1.20
+docker tag antropov/avt-car-bbox-yolo:0.1.20 antropov/avt-car-bbox-yolo:latest
 docker push antropov/avt-car-bbox-yolo:latest
 ```
 
@@ -500,7 +515,7 @@ The API reports its app version in both `/health` and detection responses:
 
 ```json
 {
-  "app_version": "0.1.19"
+  "app_version": "0.1.20"
 }
 ```
 

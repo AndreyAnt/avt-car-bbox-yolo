@@ -7,7 +7,7 @@
             "count": 2,
             "items": [
               {
-                "app_version": "0.1.19",
+                "app_version": "0.1.20",
                 "bbox_xyxy": [
                   5503.612548828125,
                   1325.8834228515625,
@@ -126,7 +126,7 @@
       "DetectionResponse": {
         "examples": [
           {
-            "app_version": "0.1.19",
+            "app_version": "0.1.20",
             "bbox_xyxy": [
               5503.612548828125,
               1325.8834228515625,
@@ -142,7 +142,7 @@
             "wraps_x": true
           },
           {
-            "app_version": "0.1.19",
+            "app_version": "0.1.20",
             "filename": "empty-parking.jpg",
             "image_size": {
               "h": 960,
@@ -155,7 +155,7 @@
           "app_version": {
             "description": "Application version served by this container.",
             "examples": [
-              "0.1.19"
+              "0.1.20"
             ],
             "title": "App Version",
             "type": "string"
@@ -277,7 +277,7 @@
       "HealthResponse": {
         "examples": [
           {
-            "app_version": "0.1.19",
+            "app_version": "0.1.20",
             "car_class_ids": [
               2,
               5,
@@ -297,7 +297,7 @@
           "app_version": {
             "description": "Application version served by this container.",
             "examples": [
-              "0.1.19"
+              "0.1.20"
             ],
             "title": "App Version",
             "type": "string"
@@ -452,15 +452,15 @@
     }
   },
   "info": {
-    "description": "Detects the main vehicle bounding box in regular and 360 panorama photos. Cars, trucks and buses are always included; vans use these categories in the bundled model. Horizontal panorama seam boxes are represented with `wraps_x=true` and may return `bbox_xyxy[2] < bbox_xyxy[0]`.",
+    "description": "Detects the main vehicle bounding box in regular and 360 panorama photos, with defaults tuned for raw exterior panoramas. Cars, trucks and buses are always included; vans use these categories in the bundled model. Horizontal panorama seam boxes are represented with `wraps_x=true` and may return `bbox_xyxy[2] < bbox_xyxy[0]`.",
     "title": "AVT Car Bounding Box YOLO API",
-    "version": "0.1.19"
+    "version": "0.1.20"
   },
   "openapi": "3.1.0",
   "paths": {
     "/detect": {
       "post": {
-        "description": "Accepts one uploaded image, runs YOLO vehicle detection, ranks detections by visible area with a vertical-center bonus, and optionally verifies seam-wrapped vehicles by rerunning detection on a half-rolled panorama. Verified vehicles compete with the first-pass selection using the same score.",
+        "description": "Accepts one uploaded image, runs YOLO vehicle detection, ranks detections by visible area with vertical-center and horizontal center/seam priors, and optionally verifies seam-wrapped vehicles by rerunning detection on a half-rolled panorama. Verified vehicles compete with the first-pass selection using the same score.",
         "operationId": "detect_detect_post",
         "parameters": [
           {
@@ -486,10 +486,10 @@
             "name": "imgsz",
             "required": false,
             "schema": {
-              "default": 640,
+              "default": 1280,
               "description": "YOLO inference image size. Larger values can improve small-vehicle detection at higher cost.",
               "examples": [
-                640
+                1280
               ],
               "maximum": 1920,
               "minimum": 320,
@@ -577,13 +577,13 @@
             }
           },
           {
-            "description": "Strength of the bbox vertical-center bonus. 0 disables this bonus; 1 gives up to a 2x area multiplier at half the image height. Other optional priors are controlled separately.",
+            "description": "Strength of the bbox vertical-center bonus. 0 disables this bonus; 1 gives up to a 2x area multiplier at half the image height. Other position priors are controlled separately.",
             "in": "query",
             "name": "vertical_center_weight",
             "required": false,
             "schema": {
               "default": 1.0,
-              "description": "Strength of the bbox vertical-center bonus. 0 disables this bonus; 1 gives up to a 2x area multiplier at half the image height. Other optional priors are controlled separately.",
+              "description": "Strength of the bbox vertical-center bonus. 0 disables this bonus; 1 gives up to a 2x area multiplier at half the image height. Other position priors are controlled separately.",
               "examples": [
                 1.0
               ],
@@ -594,16 +594,16 @@
             }
           },
           {
-            "description": "Optional bonus for bbox centers near the panorama midpoint or horizontal seam. 0 disables it; 1 adds up to a 2x multiplier. Use only for captures with known center/seam alignment; arbitrary panorama yaw changes this priority.",
+            "description": "Bonus for bbox centers near the panorama midpoint or horizontal seam. Defaults to 1, adding up to a 2x multiplier; 0 disables it. Use for captures with known center/seam alignment; arbitrary panorama yaw changes this priority.",
             "in": "query",
             "name": "horizontal_center_weight",
             "required": false,
             "schema": {
-              "default": 0.0,
-              "description": "Optional bonus for bbox centers near the panorama midpoint or horizontal seam. 0 disables it; 1 adds up to a 2x multiplier. Use only for captures with known center/seam alignment; arbitrary panorama yaw changes this priority.",
+              "default": 1.0,
+              "description": "Bonus for bbox centers near the panorama midpoint or horizontal seam. Defaults to 1, adding up to a 2x multiplier; 0 disables it. Use for captures with known center/seam alignment; arbitrary panorama yaw changes this priority.",
               "examples": [
-                0.0,
-                1.0
+                1.0,
+                0.0
               ],
               "maximum": 4.0,
               "minimum": 0.0,
@@ -612,7 +612,7 @@
             }
           },
           {
-            "description": "Optional Gaussian vertical-center prior, expressed as a fraction of image height. Omit to preserve existing ranking. Smaller values favor a narrower band around mid-height. Intended for level raw exterior panoramas, not perspective previews or interior/detail shots. 0.035 is an experimental setting validated on one capture.",
+            "description": "Gaussian vertical-center prior, expressed as a fraction of image height. Defaults to 0.035. Smaller values favor a narrower band around mid-height. Intended for level raw exterior panoramas, not perspective previews or interior/detail shots. This setting was calibrated on one raw capture.",
             "in": "query",
             "name": "vertical_center_sigma",
             "required": false,
@@ -627,7 +627,8 @@
                   "type": "null"
                 }
               ],
-              "description": "Optional Gaussian vertical-center prior, expressed as a fraction of image height. Omit to preserve existing ranking. Smaller values favor a narrower band around mid-height. Intended for level raw exterior panoramas, not perspective previews or interior/detail shots. 0.035 is an experimental setting validated on one capture.",
+              "default": 0.035,
+              "description": "Gaussian vertical-center prior, expressed as a fraction of image height. Defaults to 0.035. Smaller values favor a narrower band around mid-height. Intended for level raw exterior panoramas, not perspective previews or interior/detail shots. This setting was calibrated on one raw capture.",
               "examples": [
                 0.035
               ],
@@ -694,7 +695,7 @@
     },
     "/detect-batch": {
       "post": {
-        "description": "Accepts multiple uploaded images and returns one item per file in upload order. Invalid files are reported as per-file error items while valid files continue through YOLO inference. Vehicles are ranked by visible area with a vertical-center bonus, using the same selection as /detect.",
+        "description": "Accepts multiple uploaded images and returns one item per file in upload order. Invalid files are reported as per-file error items while valid files continue through YOLO inference. Vehicles are ranked by visible area with vertical-center and horizontal center/seam priors, using the same selection as /detect.",
         "operationId": "detect_batch_detect_batch_post",
         "parameters": [
           {
@@ -720,10 +721,10 @@
             "name": "imgsz",
             "required": false,
             "schema": {
-              "default": 640,
+              "default": 1280,
               "description": "YOLO inference image size. Larger values can improve small-vehicle detection at higher cost.",
               "examples": [
-                640
+                1280
               ],
               "maximum": 1920,
               "minimum": 320,
@@ -828,13 +829,13 @@
             }
           },
           {
-            "description": "Strength of the bbox vertical-center bonus. 0 disables this bonus; 1 gives up to a 2x area multiplier at half the image height. Other optional priors are controlled separately.",
+            "description": "Strength of the bbox vertical-center bonus. 0 disables this bonus; 1 gives up to a 2x area multiplier at half the image height. Other position priors are controlled separately.",
             "in": "query",
             "name": "vertical_center_weight",
             "required": false,
             "schema": {
               "default": 1.0,
-              "description": "Strength of the bbox vertical-center bonus. 0 disables this bonus; 1 gives up to a 2x area multiplier at half the image height. Other optional priors are controlled separately.",
+              "description": "Strength of the bbox vertical-center bonus. 0 disables this bonus; 1 gives up to a 2x area multiplier at half the image height. Other position priors are controlled separately.",
               "examples": [
                 1.0
               ],
@@ -845,16 +846,16 @@
             }
           },
           {
-            "description": "Optional bonus for bbox centers near the panorama midpoint or horizontal seam. 0 disables it; 1 adds up to a 2x multiplier. Use only for captures with known center/seam alignment; arbitrary panorama yaw changes this priority.",
+            "description": "Bonus for bbox centers near the panorama midpoint or horizontal seam. Defaults to 1, adding up to a 2x multiplier; 0 disables it. Use for captures with known center/seam alignment; arbitrary panorama yaw changes this priority.",
             "in": "query",
             "name": "horizontal_center_weight",
             "required": false,
             "schema": {
-              "default": 0.0,
-              "description": "Optional bonus for bbox centers near the panorama midpoint or horizontal seam. 0 disables it; 1 adds up to a 2x multiplier. Use only for captures with known center/seam alignment; arbitrary panorama yaw changes this priority.",
+              "default": 1.0,
+              "description": "Bonus for bbox centers near the panorama midpoint or horizontal seam. Defaults to 1, adding up to a 2x multiplier; 0 disables it. Use for captures with known center/seam alignment; arbitrary panorama yaw changes this priority.",
               "examples": [
-                0.0,
-                1.0
+                1.0,
+                0.0
               ],
               "maximum": 4.0,
               "minimum": 0.0,
@@ -863,7 +864,7 @@
             }
           },
           {
-            "description": "Optional Gaussian vertical-center prior, expressed as a fraction of image height. Omit to preserve existing ranking. Smaller values favor a narrower band around mid-height. Intended for level raw exterior panoramas, not perspective previews or interior/detail shots. 0.035 is an experimental setting validated on one capture.",
+            "description": "Gaussian vertical-center prior, expressed as a fraction of image height. Defaults to 0.035. Smaller values favor a narrower band around mid-height. Intended for level raw exterior panoramas, not perspective previews or interior/detail shots. This setting was calibrated on one raw capture.",
             "in": "query",
             "name": "vertical_center_sigma",
             "required": false,
@@ -878,7 +879,8 @@
                   "type": "null"
                 }
               ],
-              "description": "Optional Gaussian vertical-center prior, expressed as a fraction of image height. Omit to preserve existing ranking. Smaller values favor a narrower band around mid-height. Intended for level raw exterior panoramas, not perspective previews or interior/detail shots. 0.035 is an experimental setting validated on one capture.",
+              "default": 0.035,
+              "description": "Gaussian vertical-center prior, expressed as a fraction of image height. Defaults to 0.035. Smaller values favor a narrower band around mid-height. Intended for level raw exterior panoramas, not perspective previews or interior/detail shots. This setting was calibrated on one raw capture.",
               "examples": [
                 0.035
               ],

@@ -14,6 +14,7 @@ from car_detection_logic import (
 IMG_W = 2000
 IMG_H = 1000
 SHIFT = IMG_W // 2
+LEGACY_POSITION_PRIORS = {"horizontal_center_weight": 0.0, "vertical_center_sigma": None}
 
 
 def _candidate(bbox, confidence=0.8):
@@ -25,11 +26,11 @@ def _rolled_candidate(original_bbox, confidence=0.8):
     return _candidate([(x1 + SHIFT) % IMG_W, y1, (x2 + SHIFT) % IMG_W, y2], confidence)
 
 
-class CarRankingTests(unittest.TestCase):
+class BoundedVerticalPriorityTests(unittest.TestCase):
     def test_centered_car_beats_slightly_larger_foreground_car(self):
         boxes = [[0, 650, 600, 850], [700, 400, 1200, 600]]
 
-        index, confidence = _pick_main_car_xyxy(boxes, [0.99, 0.7], IMG_W, IMG_H)
+        index, confidence = _pick_main_car_xyxy(boxes, [0.99, 0.7], IMG_W, IMG_H, **LEGACY_POSITION_PRIORS)
 
         self.assertEqual(index, 1)
         self.assertEqual(confidence, 0.7)
@@ -37,21 +38,21 @@ class CarRankingTests(unittest.TestCase):
     def test_zero_weight_restores_area_only_ranking(self):
         boxes = [[0, 650, 600, 850], [700, 400, 1200, 600]]
 
-        ranked = _rank_car_candidates_xyxy(boxes, [0.8, 0.8], IMG_W, IMG_H, 0.0)
+        ranked = _rank_car_candidates_xyxy(boxes, [0.8, 0.8], IMG_W, IMG_H, 0.0, **LEGACY_POSITION_PRIORS)
 
         self.assertEqual(ranked, [(0, 120000.0), (1, 100000.0)])
 
     def test_tiny_centered_background_car_does_not_beat_large_car(self):
         boxes = [[0, 600, 800, 800], [900, 450, 1100, 550]]
 
-        index, _ = _pick_main_car_xyxy(boxes, [0.7, 0.99], IMG_W, IMG_H)
+        index, _ = _pick_main_car_xyxy(boxes, [0.7, 0.99], IMG_W, IMG_H, **LEGACY_POSITION_PRIORS)
 
         self.assertEqual(index, 0)
 
     def test_area_still_decides_when_vertical_centers_match(self):
         boxes = [[100, 400, 600, 600], [900, 400, 1500, 600]]
 
-        index, _ = _pick_main_car_xyxy(boxes, [0.99, 0.7], IMG_W, IMG_H)
+        index, _ = _pick_main_car_xyxy(boxes, [0.99, 0.7], IMG_W, IMG_H, **LEGACY_POSITION_PRIORS)
 
         self.assertEqual(index, 1)
 
@@ -60,13 +61,13 @@ class CarRankingTests(unittest.TestCase):
 
         for confidences, expected in (([0.9, 0.7], 0), ([0.7, 0.9], 1)):
             with self.subTest(confidences=confidences):
-                ranked = _rank_car_candidates_xyxy(boxes, confidences, IMG_W, IMG_H)
+                ranked = _rank_car_candidates_xyxy(boxes, confidences, IMG_W, IMG_H, **LEGACY_POSITION_PRIORS)
                 self.assertEqual(ranked[0][1], ranked[1][1])
                 self.assertEqual(ranked[0][0], expected)
 
     def test_horizontal_panorama_offsets_preserve_scores_and_selection(self):
         boxes = [[0, 650, 600, 850], [700, 400, 1200, 600]]
-        expected = _rank_car_candidates_xyxy(boxes, [0.9, 0.7], IMG_W, IMG_H)
+        expected = _rank_car_candidates_xyxy(boxes, [0.9, 0.7], IMG_W, IMG_H, **LEGACY_POSITION_PRIORS)
 
         for offset in (0, 137, 800, 1000, 1400, 1999):
             with self.subTest(offset=offset):
@@ -75,7 +76,7 @@ class CarRankingTests(unittest.TestCase):
                     for x1, y1, x2, y2 in boxes
                 ]
                 self.assertEqual(
-                    _rank_car_candidates_xyxy(shifted, [0.9, 0.7], IMG_W, IMG_H),
+                    _rank_car_candidates_xyxy(shifted, [0.9, 0.7], IMG_W, IMG_H, **LEGACY_POSITION_PRIORS),
                     expected,
                 )
 
@@ -86,39 +87,41 @@ class CarRankingTests(unittest.TestCase):
             with self.subTest(scale=scale):
                 index, _ = _pick_main_car_xyxy(
                     [[value * scale for value in box] for box in boxes],
-                    [0.8, 0.8], int(IMG_W * scale), int(IMG_H * scale),
+                    [0.8, 0.8], int(IMG_W * scale), int(IMG_H * scale), **LEGACY_POSITION_PRIORS,
                 )
                 self.assertEqual(index, 1)
 
     def test_equal_distance_above_and_below_mid_height_has_equal_priority(self):
         boxes = [[0, 150, 600, 350], [700, 650, 1300, 850]]
 
-        ranked = _rank_car_candidates_xyxy(boxes, [0.8, 0.8], IMG_W, IMG_H)
+        ranked = _rank_car_candidates_xyxy(boxes, [0.8, 0.8], IMG_W, IMG_H, **LEGACY_POSITION_PRIORS)
 
         self.assertEqual(ranked[0][1], ranked[1][1])
 
     def test_center_and_area_use_clamped_image_coordinates(self):
         boxes = [[200, -500, 800, 200], [200, 0, 800, 200]]
 
-        ranked = _rank_car_candidates_xyxy(boxes, [0.8, 0.8], IMG_W, IMG_H)
+        ranked = _rank_car_candidates_xyxy(boxes, [0.8, 0.8], IMG_W, IMG_H, **LEGACY_POSITION_PRIORS)
 
         self.assertEqual(ranked[0][1], ranked[1][1])
 
     def test_empty_detections_return_empty_ranking(self):
-        self.assertEqual(_rank_car_candidates_xyxy([], [], IMG_W, IMG_H), [])
+        self.assertEqual(_rank_car_candidates_xyxy([], [], IMG_W, IMG_H, **LEGACY_POSITION_PRIORS), [])
 
     def test_zero_height_does_not_divide_by_zero(self):
-        self.assertEqual(_rank_car_candidates_xyxy([[0, 0, 100, 200]], [0.8], IMG_W, 0), [(0, 0.0)])
+        self.assertEqual(_rank_car_candidates_xyxy([[0, 0, 100, 200]], [0.8], IMG_W, 0, **LEGACY_POSITION_PRIORS), [(0, 0.0)])
 
 
-class OptionalPositionPriorTests(unittest.TestCase):
+class PositionPriorTests(unittest.TestCase):
     def test_disabled_priors_preserve_legacy_score_exactly(self):
         for bbox in ([0, 650, 600, 850], [1700, 400, 300, 600], [400, -200, 650, 333]):
             metrics = _bbox_metrics(*bbox, IMG_W, IMG_H)
             distance = max(0., min(1., abs(2. * metrics["center_xy"][1] / IMG_H - 1.)))
             expected = float(metrics["area"]) * (1. + 1.7 * (1. - distance))
             with self.subTest(bbox=bbox):
-                self.assertEqual(_main_car_score(metrics, IMG_H, 1.7), expected)
+                self.assertEqual(_main_car_score(
+                    metrics, IMG_H, 1.7, **LEGACY_POSITION_PRIORS,
+                ), expected)
                 self.assertEqual(_main_car_score(
                     metrics, IMG_H, 1.7, img_w=IMG_W,
                     horizontal_center_weight=0., vertical_center_sigma=None,
@@ -148,9 +151,12 @@ class OptionalPositionPriorTests(unittest.TestCase):
 
     def test_gaussian_can_reject_large_foreground_vehicle(self):
         boxes = [[0, 650, 1200, 850], [700, 430, 1200, 630]]
-        self.assertEqual(_pick_main_car_xyxy(boxes, [0.9, 0.7], IMG_W, IMG_H)[0], 0)
         self.assertEqual(_pick_main_car_xyxy(
-            boxes, [0.9, 0.7], IMG_W, IMG_H, vertical_center_sigma=.035,
+            boxes, [0.9, 0.7], IMG_W, IMG_H, **LEGACY_POSITION_PRIORS,
+        )[0], 0)
+        self.assertEqual(_pick_main_car_xyxy(
+            boxes, [0.9, 0.7], IMG_W, IMG_H,
+            horizontal_center_weight=0., vertical_center_sigma=.035,
         )[0], 1)
 
     def test_gaussian_is_symmetric_and_has_no_bbox_height_bonus(self):
@@ -178,11 +184,11 @@ class OptionalPositionPriorTests(unittest.TestCase):
         metrics = _bbox_metrics(400, 400, 600, 600, IMG_W, IMG_H)
         for sigma in (0., -.05, float("inf"), float("nan")):
             with self.subTest(sigma=sigma), self.assertRaises(ValueError):
-                _main_car_score(metrics, IMG_H, 1., vertical_center_sigma=sigma)
+                _main_car_score(metrics, IMG_H, 1., img_w=IMG_W, vertical_center_sigma=sigma)
 
     def test_extremely_narrow_gaussian_does_not_overflow(self):
         metrics = _bbox_metrics(400, 450, 600, 650, IMG_W, IMG_H)
-        self.assertEqual(_main_car_score(metrics, IMG_H, 1., vertical_center_sigma=1e-300), 0.)
+        self.assertEqual(_main_car_score(metrics, IMG_H, 1., img_w=IMG_W, vertical_center_sigma=1e-300), 0.)
 
 
 class SeamRankingTests(unittest.TestCase):
@@ -211,6 +217,7 @@ class SeamRankingTests(unittest.TestCase):
                                     .3501618504524231, 0., width, height)
         self.assertIsNotNone(_select_verified_rolled_candidate(
             [rolled], [edge], width, height, width // 2, main_candidate=main,
+            **LEGACY_POSITION_PRIORS,
         ))
         self.assertIsNone(_select_verified_rolled_candidate(
             [rolled], [edge], width, height, width // 2, main_candidate=main,
@@ -251,6 +258,7 @@ class SeamRankingTests(unittest.TestCase):
         verified = _select_verified_rolled_candidate(
             [_rolled_candidate(bbox)], [_candidate([0, 650, 300, 850])],
             IMG_W, IMG_H, SHIFT, main_candidate=main, vertical_center_weight=0.0,
+            **LEGACY_POSITION_PRIORS,
         )
 
         self.assertIsNotNone(verified)
@@ -313,7 +321,7 @@ class SeamRankingTests(unittest.TestCase):
                     self.assertIsNone(verified)
 
     def test_high_priority_seam_car_still_requires_matching_edge_evidence(self):
-        for options in ({}, {"horizontal_center_weight": 1., "vertical_center_sigma": .035}):
+        for options in (LEGACY_POSITION_PRIORS, {}):
             with self.subTest(options=options):
                 verified = _select_verified_rolled_candidate(
                     [_rolled_candidate([1500, 200, 500, 600])], [_candidate([0, 700, 300, 900])],

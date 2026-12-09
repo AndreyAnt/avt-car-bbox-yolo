@@ -10,6 +10,8 @@ from pydantic import BaseModel, ConfigDict, Field
 from ultralytics import YOLO
 
 from car_detection_logic import (
+    DEFAULT_HORIZONTAL_CENTER_WEIGHT,
+    DEFAULT_VERTICAL_CENTER_SIGMA,
     DEFAULT_VERTICAL_CENTER_WEIGHT,
     _bbox_metrics,
     _candidate_payload,
@@ -22,31 +24,33 @@ from car_detection_logic import (
 # Choose speed vs accuracy:
 # - yolov8n.pt: fastest
 # - yolov8s.pt: still fast, better accuracy
-APP_VERSION = "0.1.19"
+APP_VERSION = "0.1.20"
 MODEL_PATH = "yolov8n.pt"
+DEFAULT_IMGSZ = 1280
 MAX_BATCH_FILES = 100
 VERTICAL_CENTER_WEIGHT_DESCRIPTION = (
     "Strength of the bbox vertical-center bonus. 0 disables this bonus; "
     "1 gives up to a 2x area multiplier at half the image height. "
-    "Other optional priors are controlled separately."
+    "Other position priors are controlled separately."
 )
 HORIZONTAL_CENTER_WEIGHT_DESCRIPTION = (
-    "Optional bonus for bbox centers near the panorama midpoint or horizontal seam. "
-    "0 disables it; 1 adds up to a 2x multiplier. Use only for captures with known "
+    "Bonus for bbox centers near the panorama midpoint or horizontal seam. "
+    "Defaults to 1, adding up to a 2x multiplier; 0 disables it. Use for captures with known "
     "center/seam alignment; arbitrary panorama yaw changes this priority."
 )
 VERTICAL_CENTER_SIGMA_DESCRIPTION = (
-    "Optional Gaussian vertical-center prior, expressed as a fraction of image height. "
-    "Omit to preserve existing ranking. Smaller values favor a narrower band around "
+    "Gaussian vertical-center prior, expressed as a fraction of image height. "
+    "Defaults to 0.035. Smaller values favor a narrower band around "
     "mid-height. Intended for level raw exterior panoramas, not perspective previews "
-    "or interior/detail shots. 0.035 is an experimental setting validated on one capture."
+    "or interior/detail shots. This setting was calibrated on one raw capture."
 )
 
 app = FastAPI(
     title="AVT Car Bounding Box YOLO API",
     description=(
         "Detects the main vehicle bounding box in regular and 360 panorama "
-        "photos. Cars, trucks and buses are always included; vans use these "
+        "photos, with defaults tuned for raw exterior panoramas. Cars, trucks and buses "
+        "are always included; vans use these "
         "categories in the bundled model. Horizontal panorama seam boxes "
         "are represented with `wraps_x=true` "
         "and may return `bbox_xyxy[2] < bbox_xyxy[0]`."
@@ -126,15 +130,15 @@ class DetectionOptions(BaseModel):
             "examples": [
                 {
                     "conf": 0.25,
-                    "imgsz": 640,
+                    "imgsz": DEFAULT_IMGSZ,
                     "max_det": 300,
                     "candidate_limit": 10,
                     "draw_output": False,
                     "draw_suggestions": False,
                     "roll_verify": True,
                     "vertical_center_weight": DEFAULT_VERTICAL_CENTER_WEIGHT,
-                    "horizontal_center_weight": 0.0,
-                    "vertical_center_sigma": None,
+                    "horizontal_center_weight": DEFAULT_HORIZONTAL_CENTER_WEIGHT,
+                    "vertical_center_sigma": DEFAULT_VERTICAL_CENTER_SIGMA,
                 }
             ]
         }
@@ -148,11 +152,11 @@ class DetectionOptions(BaseModel):
         examples=[0.25],
     )
     imgsz: int = Field(
-        640,
+        DEFAULT_IMGSZ,
         ge=320,
         le=1920,
         description="YOLO inference image size. Larger values can improve small-vehicle detection at higher cost.",
-        examples=[640],
+        examples=[DEFAULT_IMGSZ],
     )
     max_det: int = Field(
         300,
@@ -194,12 +198,12 @@ class DetectionOptions(BaseModel):
         examples=[DEFAULT_VERTICAL_CENTER_WEIGHT],
     )
     horizontal_center_weight: float = Field(
-        0.0, ge=0.0, le=4.0,
-        description=HORIZONTAL_CENTER_WEIGHT_DESCRIPTION, examples=[0.0, 1.0],
+        DEFAULT_HORIZONTAL_CENTER_WEIGHT, ge=0.0, le=4.0,
+        description=HORIZONTAL_CENTER_WEIGHT_DESCRIPTION, examples=[DEFAULT_HORIZONTAL_CENTER_WEIGHT, 0.0],
     )
     vertical_center_sigma: Optional[float] = Field(
-        None, ge=0.01, le=0.5,
-        description=VERTICAL_CENTER_SIGMA_DESCRIPTION, examples=[0.035],
+        DEFAULT_VERTICAL_CENTER_SIGMA, ge=0.01, le=0.5,
+        description=VERTICAL_CENTER_SIGMA_DESCRIPTION, examples=[DEFAULT_VERTICAL_CENTER_SIGMA],
     )
 
 
@@ -209,7 +213,7 @@ class BatchDetectionOptions(DetectionOptions):
             "examples": [
                 {
                     "conf": 0.25,
-                    "imgsz": 640,
+                    "imgsz": DEFAULT_IMGSZ,
                     "max_det": 300,
                     "candidate_limit": 10,
                     "chunk_size": 8,
@@ -217,8 +221,8 @@ class BatchDetectionOptions(DetectionOptions):
                     "draw_suggestions": False,
                     "roll_verify": True,
                     "vertical_center_weight": DEFAULT_VERTICAL_CENTER_WEIGHT,
-                    "horizontal_center_weight": 0.0,
-                    "vertical_center_sigma": None,
+                    "horizontal_center_weight": DEFAULT_HORIZONTAL_CENTER_WEIGHT,
+                    "vertical_center_sigma": DEFAULT_VERTICAL_CENTER_SIGMA,
                 }
             ]
         }
@@ -367,8 +371,8 @@ def _result_to_payload(
     img_w: int,
     img_h: int,
     vertical_center_weight: float = DEFAULT_VERTICAL_CENTER_WEIGHT,
-    horizontal_center_weight: float = 0.0,
-    vertical_center_sigma: Optional[float] = None,
+    horizontal_center_weight: float = DEFAULT_HORIZONTAL_CENTER_WEIGHT,
+    vertical_center_sigma: Optional[float] = DEFAULT_VERTICAL_CENTER_SIGMA,
 ) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
     if result.boxes is None or len(result.boxes) == 0:
         return {"bbox_xyxy": None, "confidence": None, "wraps_x": False}, []
@@ -427,8 +431,8 @@ def _rolled_verify_payload(
     imgsz: int,
     max_det: int,
     vertical_center_weight: float = DEFAULT_VERTICAL_CENTER_WEIGHT,
-    horizontal_center_weight: float = 0.0,
-    vertical_center_sigma: Optional[float] = None,
+    horizontal_center_weight: float = DEFAULT_HORIZONTAL_CENTER_WEIGHT,
+    vertical_center_sigma: Optional[float] = DEFAULT_VERTICAL_CENTER_SIGMA,
 ) -> Optional[Dict[str, Any]]:
     edge_candidates = _find_seam_edge_candidates(candidates, img_w, img_h)
     if not edge_candidates:
@@ -507,11 +511,11 @@ def _detection_options(
         examples=[0.25],
     ),
     imgsz: int = Query(
-        640,
+        DEFAULT_IMGSZ,
         ge=320,
         le=1920,
         description="YOLO inference image size. Larger values can improve small-vehicle detection at higher cost.",
-        examples=[640],
+        examples=[DEFAULT_IMGSZ],
     ),
     max_det: int = Query(
         300,
@@ -553,12 +557,12 @@ def _detection_options(
         examples=[DEFAULT_VERTICAL_CENTER_WEIGHT],
     ),
     horizontal_center_weight: float = Query(
-        0.0, ge=0.0, le=4.0,
-        description=HORIZONTAL_CENTER_WEIGHT_DESCRIPTION, examples=[0.0, 1.0],
+        DEFAULT_HORIZONTAL_CENTER_WEIGHT, ge=0.0, le=4.0,
+        description=HORIZONTAL_CENTER_WEIGHT_DESCRIPTION, examples=[DEFAULT_HORIZONTAL_CENTER_WEIGHT, 0.0],
     ),
     vertical_center_sigma: Optional[float] = Query(
-        None, ge=0.01, le=0.5,
-        description=VERTICAL_CENTER_SIGMA_DESCRIPTION, examples=[0.035],
+        DEFAULT_VERTICAL_CENTER_SIGMA, ge=0.01, le=0.5,
+        description=VERTICAL_CENTER_SIGMA_DESCRIPTION, examples=[DEFAULT_VERTICAL_CENTER_SIGMA],
     ),
 ) -> DetectionOptions:
     return DetectionOptions(
@@ -584,11 +588,11 @@ def _batch_detection_options(
         examples=[0.25],
     ),
     imgsz: int = Query(
-        640,
+        DEFAULT_IMGSZ,
         ge=320,
         le=1920,
         description="YOLO inference image size. Larger values can improve small-vehicle detection at higher cost.",
-        examples=[640],
+        examples=[DEFAULT_IMGSZ],
     ),
     max_det: int = Query(
         300,
@@ -637,12 +641,12 @@ def _batch_detection_options(
         examples=[DEFAULT_VERTICAL_CENTER_WEIGHT],
     ),
     horizontal_center_weight: float = Query(
-        0.0, ge=0.0, le=4.0,
-        description=HORIZONTAL_CENTER_WEIGHT_DESCRIPTION, examples=[0.0, 1.0],
+        DEFAULT_HORIZONTAL_CENTER_WEIGHT, ge=0.0, le=4.0,
+        description=HORIZONTAL_CENTER_WEIGHT_DESCRIPTION, examples=[DEFAULT_HORIZONTAL_CENTER_WEIGHT, 0.0],
     ),
     vertical_center_sigma: Optional[float] = Query(
-        None, ge=0.01, le=0.5,
-        description=VERTICAL_CENTER_SIGMA_DESCRIPTION, examples=[0.035],
+        DEFAULT_VERTICAL_CENTER_SIGMA, ge=0.01, le=0.5,
+        description=VERTICAL_CENTER_SIGMA_DESCRIPTION, examples=[DEFAULT_VERTICAL_CENTER_SIGMA],
     ),
 ) -> BatchDetectionOptions:
     return BatchDetectionOptions(
@@ -662,13 +666,13 @@ def _batch_detection_options(
 
 @app.on_event("startup")
 def warm_up_model():
-    # Warm a tiny inference before the worker starts taking traffic. This reduces
+    # Warm inference at the default size before the worker starts taking traffic. This reduces
     # first-request latency spikes and helps Runpod only route to actually-ready workers.
-    warmup_image = np.zeros((640, 640, 3), dtype=np.uint8)
+    warmup_image = np.zeros((DEFAULT_IMGSZ, DEFAULT_IMGSZ, 3), dtype=np.uint8)
     model.predict(
         source=warmup_image,
         conf=0.25,
-        imgsz=640,
+        imgsz=DEFAULT_IMGSZ,
         classes=VEHICLE_CLASS_IDS,
         verbose=False,
     )
@@ -721,8 +725,8 @@ def _build_detection_response(
     imgsz: int,
     max_det: int,
     vertical_center_weight: float = DEFAULT_VERTICAL_CENTER_WEIGHT,
-    horizontal_center_weight: float = 0.0,
-    vertical_center_sigma: Optional[float] = None,
+    horizontal_center_weight: float = DEFAULT_HORIZONTAL_CENTER_WEIGHT,
+    vertical_center_sigma: Optional[float] = DEFAULT_VERTICAL_CENTER_SIGMA,
 ):
     detection_payload, candidates = _result_to_payload(
         result, img_w, img_h, vertical_center_weight,
@@ -776,7 +780,7 @@ def _build_detection_response(
     summary="Detect the main vehicle in one image",
     description=(
         "Accepts one uploaded image, runs YOLO vehicle detection, ranks detections "
-        "by visible area with a vertical-center bonus, and optionally verifies "
+        "by visible area with vertical-center and horizontal center/seam priors, and optionally verifies "
         "seam-wrapped vehicles by rerunning detection on a half-rolled panorama. "
         "Verified vehicles compete with the first-pass selection using the same score."
     ),
@@ -838,7 +842,7 @@ async def detect(
         "Accepts multiple uploaded images and returns one item per file in upload "
         "order. Invalid files are reported as per-file error items while valid "
         "files continue through YOLO inference. Vehicles are ranked by visible area "
-        "with a vertical-center bonus, using the same selection as /detect."
+        "with vertical-center and horizontal center/seam priors, using the same selection as /detect."
     ),
     responses={
         400: {

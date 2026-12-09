@@ -189,17 +189,17 @@ class CarDetectionLogicTests(unittest.TestCase):
                 else:
                     self.assertGreaterEqual(case.bbox_xyxy[2], case.bbox_xyxy[0])
 
-    def test_real_runpod_bbox_priority_is_invariant_to_horizontal_offset(self):
+    def test_real_runpod_bbox_priority_is_yaw_invariant_when_x_bonus_is_disabled(self):
         for case in REAL_RUNPOD_CASES:
             expected_score = _rank_car_candidates_xyxy(
-                [case.bbox_xyxy], [case.confidence], IMG_W, IMG_H,
+                [case.bbox_xyxy], [case.confidence], IMG_W, IMG_H, horizontal_center_weight=0.0,
             )[0][1]
             for offset in (1, 137, SHIFT, IMG_W - 1):
                 with self.subTest(case=case.name, offset=offset):
                     x1, y1, x2, y2 = case.bbox_xyxy
                     shifted_bbox = [(x1 + offset) % IMG_W, y1, (x2 + offset) % IMG_W, y2]
                     actual_score = _rank_car_candidates_xyxy(
-                        [shifted_bbox], [case.confidence], IMG_W, IMG_H,
+                        [shifted_bbox], [case.confidence], IMG_W, IMG_H, horizontal_center_weight=0.0,
                     )[0][1]
                     self.assertAlmostEqual(actual_score, expected_score, places=6)
 
