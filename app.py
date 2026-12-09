@@ -1,5 +1,6 @@
 import base64
 import io
+import logging
 import os
 from typing import Annotated, Any, Dict, List, Literal, Optional, Tuple, Union
 
@@ -20,9 +21,12 @@ from car_detection_logic import (
     _bbox_metrics,
     _candidate_payload,
     _find_seam_edge_candidates,
+    _map_crop_bbox_to_original,
+    _operator_crop_region,
     _operator_target_x,
     _person_class_ids,
     _rank_car_candidates_xyxy,
+    _select_refined_candidate,
     _select_verified_rolled_candidate,
     _vehicle_class_ids,
 )
@@ -30,10 +34,11 @@ from car_detection_logic import (
 # Choose speed vs accuracy:
 # - yolov8n.pt: fastest
 # - yolov8s.pt: still fast, better accuracy
-APP_VERSION = "0.1.23"
+APP_VERSION = "0.1.24"
 MODEL_PATH = "yolov8n.pt"
 DEFAULT_IMGSZ = 1920
 MAX_BATCH_FILES = 100
+logger = logging.getLogger(__name__)
 ShotType = Literal["a", "b", "c", "d", "other"]
 SKIPPED_SHOT_TYPES = frozenset({"other"})
 SHOT_TYPE_DESCRIPTION = (
@@ -544,6 +549,55 @@ def _rolled_verify_payload(
     )
 
 
+def _crop_refinement_payload(
+    img_array: np.ndarray,
+    img_w: int,
+    img_h: int,
+    main_payload: Dict[str, Any],
+    conf: float,
+    imgsz: int,
+    max_det: int,
+    vertical_center_weight: float,
+    *,
+    horizontal_center_weight: float,
+    vertical_center_sigma: Optional[float],
+    vertical_center_target: float,
+    operator_target_x: Optional[float],
+) -> Dict[str, Any]:
+    """Add a closer vehicle pass for 2:1 panoramas with an operator direction."""
+    region = _operator_crop_region(img_w, img_h, operator_target_x, vertical_center_target)
+    if region is None:
+        return main_payload
+    left, top, width, height = region
+    right = left + width
+    if right <= img_w:
+        crop = img_array[top:top + height, left:right]
+    else:
+        crop = np.concatenate((img_array[top:top + height, left:],
+                               img_array[top:top + height, :right - img_w]), axis=1)
+    try:
+        result = _predict_car_result(np.ascontiguousarray(crop), conf, imgsz, max_det)
+    except Exception:
+        # Optional refinement must not turn a completed detection into HTTP 500.
+        logger.exception("Vehicle crop inference failed; retaining the original detection")
+        return main_payload
+    if result.boxes is None or len(result.boxes) == 0:
+        return main_payload
+    boxes, confidences = [], []
+    for box, confidence in zip(result.boxes.xyxy.cpu().numpy(), result.boxes.conf.cpu().numpy()):
+        mapped = _map_crop_bbox_to_original(box, region, img_w)
+        if mapped is not None:
+            boxes.append(mapped)
+            confidences.append(float(confidence))
+    return _select_refined_candidate(
+        main_payload, boxes, confidences, img_w, img_h, vertical_center_weight,
+        horizontal_center_weight=horizontal_center_weight,
+        vertical_center_sigma=vertical_center_sigma,
+        vertical_center_target=vertical_center_target,
+        operator_target_x=operator_target_x,
+    )
+
+
 def _draw_bbox(draw: ImageDraw.ImageDraw, bbox_xyxy, img_w: int, color, line_width: int) -> None:
     x1, y1, x2, y2 = bbox_xyxy
     if x2 < x1:
@@ -856,6 +910,15 @@ def _build_detection_response(
         )
         if verified_payload is not None:
             detection_payload = verified_payload
+
+    detection_payload = _crop_refinement_payload(
+        img_array, img_w, img_h, detection_payload, conf, imgsz, max_det,
+        vertical_center_weight,
+        horizontal_center_weight=horizontal_center_weight,
+        vertical_center_sigma=vertical_center_sigma,
+        vertical_center_target=vertical_center_target,
+        operator_target_x=operator_target_x,
+    )
 
     payload = {
         "filename": filename,

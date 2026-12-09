@@ -1,0 +1,726 @@
+{
+  "paths": {
+    "/detect": {
+      "post": {
+        "operationId": "detect_detect_post",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "conf",
+            "required": false,
+            "schema": {
+              "default": 0.25,
+              "maximum": 1.0,
+              "minimum": 0.0,
+              "type": "number"
+            }
+          },
+          {
+            "in": "query",
+            "name": "imgsz",
+            "required": false,
+            "schema": {
+              "default": 1920,
+              "maximum": 1920,
+              "minimum": 320,
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "max_det",
+            "required": false,
+            "schema": {
+              "default": 300,
+              "maximum": 1000,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "candidate_limit",
+            "required": false,
+            "schema": {
+              "default": 10,
+              "maximum": 100,
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "draw_output",
+            "required": false,
+            "schema": {
+              "default": false,
+              "type": "boolean"
+            }
+          },
+          {
+            "in": "query",
+            "name": "draw_suggestions",
+            "required": false,
+            "schema": {
+              "default": false,
+              "type": "boolean"
+            }
+          },
+          {
+            "in": "query",
+            "name": "roll_verify",
+            "required": false,
+            "schema": {
+              "default": true,
+              "type": "boolean"
+            }
+          },
+          {
+            "in": "query",
+            "name": "vertical_center_weight",
+            "required": false,
+            "schema": {
+              "default": 1.0,
+              "maximum": 4.0,
+              "minimum": 0.0,
+              "type": "number"
+            }
+          },
+          {
+            "in": "query",
+            "name": "horizontal_center_weight",
+            "required": false,
+            "schema": {
+              "default": 0.0,
+              "maximum": 4.0,
+              "minimum": 0.0,
+              "type": "number"
+            }
+          },
+          {
+            "in": "query",
+            "name": "vertical_center_sigma",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maximum": 0.5,
+                  "minimum": 0.01,
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": 0.035
+            }
+          },
+          {
+            "in": "query",
+            "name": "shot_type",
+            "required": false,
+            "schema": {
+              "default": "b",
+              "enum": [
+                "a",
+                "b",
+                "c",
+                "d",
+                "other"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "operator_prior",
+            "required": false,
+            "schema": {
+              "default": true,
+              "type": "boolean"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "$ref": "#/components/schemas/Body_detect_detect_post"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DetectionResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {}
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "tags": [
+          "Detection"
+        ]
+      }
+    },
+    "/detect-batch": {
+      "post": {
+        "operationId": "detect_batch_detect_batch_post",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "conf",
+            "required": false,
+            "schema": {
+              "default": 0.25,
+              "maximum": 1.0,
+              "minimum": 0.0,
+              "type": "number"
+            }
+          },
+          {
+            "in": "query",
+            "name": "imgsz",
+            "required": false,
+            "schema": {
+              "default": 1920,
+              "maximum": 1920,
+              "minimum": 320,
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "max_det",
+            "required": false,
+            "schema": {
+              "default": 300,
+              "maximum": 1000,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "candidate_limit",
+            "required": false,
+            "schema": {
+              "default": 10,
+              "maximum": 100,
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "chunk_size",
+            "required": false,
+            "schema": {
+              "default": 8,
+              "maximum": 32,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "draw_output",
+            "required": false,
+            "schema": {
+              "default": false,
+              "type": "boolean"
+            }
+          },
+          {
+            "in": "query",
+            "name": "draw_suggestions",
+            "required": false,
+            "schema": {
+              "default": false,
+              "type": "boolean"
+            }
+          },
+          {
+            "in": "query",
+            "name": "roll_verify",
+            "required": false,
+            "schema": {
+              "default": true,
+              "type": "boolean"
+            }
+          },
+          {
+            "in": "query",
+            "name": "vertical_center_weight",
+            "required": false,
+            "schema": {
+              "default": 1.0,
+              "maximum": 4.0,
+              "minimum": 0.0,
+              "type": "number"
+            }
+          },
+          {
+            "in": "query",
+            "name": "horizontal_center_weight",
+            "required": false,
+            "schema": {
+              "default": 0.0,
+              "maximum": 4.0,
+              "minimum": 0.0,
+              "type": "number"
+            }
+          },
+          {
+            "in": "query",
+            "name": "vertical_center_sigma",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maximum": 0.5,
+                  "minimum": 0.01,
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": 0.035
+            }
+          },
+          {
+            "in": "query",
+            "name": "shot_type",
+            "required": false,
+            "schema": {
+              "default": "b",
+              "enum": [
+                "a",
+                "b",
+                "c",
+                "d",
+                "other"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "operator_prior",
+            "required": false,
+            "schema": {
+              "default": true,
+              "type": "boolean"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "$ref": "#/components/schemas/Body_detect_batch_detect_batch_post"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BatchDetectionResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {}
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "tags": [
+          "Detection"
+        ]
+      }
+    },
+    "/health": {
+      "get": {
+        "operationId": "health_health_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HealthResponse"
+                }
+              }
+            }
+          }
+        },
+        "tags": [
+          "Health"
+        ]
+      }
+    },
+    "/ping": {
+      "get": {
+        "operationId": "ping_ping_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PingResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {}
+            }
+          }
+        },
+        "tags": [
+          "Health"
+        ]
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "BatchDetectionResponse": {
+        "properties": {
+          "count": {
+            "type": "integer"
+          },
+          "items": {
+            "items": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/DetectionResponse"
+                },
+                {
+                  "$ref": "#/components/schemas/DetectionErrorResponse"
+                }
+              ]
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "count",
+          "items"
+        ],
+        "type": "object"
+      },
+      "Body_detect_batch_detect_batch_post": {
+        "properties": {
+          "files": {
+            "items": {
+              "format": "binary",
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "shot_types": {
+            "anyOf": [
+              {
+                "items": {
+                  "enum": [
+                    "a",
+                    "b",
+                    "c",
+                    "d",
+                    "other"
+                  ],
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "files"
+        ],
+        "type": "object"
+      },
+      "Body_detect_detect_post": {
+        "properties": {
+          "file": {
+            "format": "binary",
+            "type": "string"
+          }
+        },
+        "required": [
+          "file"
+        ],
+        "type": "object"
+      },
+      "DetectionErrorResponse": {
+        "properties": {
+          "error": {
+            "type": "string"
+          },
+          "filename": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "error"
+        ],
+        "type": "object"
+      },
+      "DetectionResponse": {
+        "properties": {
+          "app_version": {
+            "type": "string"
+          },
+          "bbox_xyxy": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "number"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "confidence": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "filename": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "image_size": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ImageSizeResponse"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "operator_prior_applied": {
+            "type": "boolean"
+          },
+          "output_image_base64": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "output_image_mime_type": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "skip_reason": {
+            "anyOf": [
+              {
+                "const": "other",
+                "enum": [
+                  "other"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "status": {
+            "enum": [
+              "selected",
+              "not_detected",
+              "skipped"
+            ],
+            "type": "string"
+          },
+          "wraps_x": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "image_size",
+          "app_version",
+          "status",
+          "operator_prior_applied",
+          "wraps_x"
+        ],
+        "type": "object"
+      },
+      "HTTPValidationError": {
+        "properties": {
+          "detail": {
+            "items": {
+              "$ref": "#/components/schemas/ValidationError"
+            },
+            "type": "array"
+          }
+        },
+        "type": "object"
+      },
+      "HealthResponse": {
+        "properties": {
+          "app_version": {
+            "type": "string"
+          },
+          "car_class_ids": {
+            "items": {
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "model": {
+            "type": "string"
+          },
+          "model_ready": {
+            "type": "boolean"
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "vehicle_class_ids": {
+            "items": {
+              "type": "integer"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "ok",
+          "model_ready",
+          "app_version",
+          "model",
+          "vehicle_class_ids",
+          "car_class_ids"
+        ],
+        "type": "object"
+      },
+      "ImageSizeResponse": {
+        "properties": {
+          "h": {
+            "type": "integer"
+          },
+          "w": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "w",
+          "h"
+        ],
+        "type": "object"
+      },
+      "PingResponse": {
+        "properties": {
+          "status": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "status"
+        ],
+        "type": "object"
+      },
+      "ValidationError": {
+        "properties": {
+          "loc": {
+            "items": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "integer"
+                }
+              ]
+            },
+            "type": "array"
+          },
+          "msg": {
+            "type": "string"
+          },
+          "type": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "loc",
+          "msg",
+          "type"
+        ],
+        "type": "object"
+      }
+    }
+  }
+}

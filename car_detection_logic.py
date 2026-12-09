@@ -277,6 +277,88 @@ def _pick_main_car_xyxy(
     return best_i, float(confs[best_i])
 
 
+def _operator_crop_region(
+    img_w: int,
+    img_h: int,
+    operator_target_x: Optional[float],
+    vertical_center_target: float,
+) -> Optional[Tuple[int, int, int, int]]:
+    """Return (left, top, width, height) for the calibrated 2:1 panorama crop.
+
+    Half-size on both axes gives the vehicle detector a closer view at the
+    same inference size. X is circular; left + width may exceed img_w.
+    A 2:1 aspect ratio is an input convention, not proof of a 360 projection.
+    Missing direction or other aspect ratios leave the original selection alone.
+    """
+    if img_w < 4 or img_h < 2 or abs(img_w - 2 * img_h) > 1:
+        return None
+    if operator_target_x is None or not math.isfinite(operator_target_x):
+        return None
+    if not math.isfinite(vertical_center_target) or not 0 <= vertical_center_target <= 1:
+        return None
+    width, height = img_w // 2, img_h // 2
+    left = round((operator_target_x % 1.0) * img_w - width / 2) % img_w
+    top = max(0, min(img_h - height, round(vertical_center_target * img_h - height / 2)))
+    return left, top, width, height
+
+
+def _map_crop_bbox_to_original(
+    bbox_xyxy: Sequence[float],
+    region: Tuple[int, int, int, int],
+    img_w: int,
+) -> Optional[List[float]]:
+    """Undo the crop offset before scoring; seam boxes retain x2 < x1."""
+    x1, y1, x2, y2 = map(float, bbox_xyxy)
+    if not all(math.isfinite(value) for value in (x1, y1, x2, y2)):
+        return None
+    left, top, width, height = region
+    x1, x2 = _clamp(x1, 0, width), _clamp(x2, 0, width)
+    y1, y2 = _clamp(y1, 0, height), _clamp(y2, 0, height)
+    if x2 <= x1 or y2 <= y1:
+        return None
+    return [(x1 + left) % img_w, y1 + top, (x2 + left) % img_w, y2 + top]
+
+
+def _select_refined_candidate(
+    main_payload: Dict[str, Any],
+    boxes_xyxy: Sequence[Sequence[float]],
+    confs: Sequence[float],
+    img_w: int,
+    img_h: int,
+    vertical_center_weight: float = DEFAULT_VERTICAL_CENTER_WEIGHT,
+    *,
+    horizontal_center_weight: float = DEFAULT_PANORAMA_HORIZONTAL_CENTER_WEIGHT,
+    vertical_center_sigma: Optional[float] = DEFAULT_VERTICAL_CENTER_SIGMA,
+    vertical_center_target: float = SHOT_VERTICAL_CENTERS["b"],
+    vertical_center_floor: float = DEFAULT_VERTICAL_CENTER_FLOOR,
+    operator_target_x: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Compete crop detections with the existing winner in ORIGINAL coordinates.
+
+    The existing winner can already be a verified seam vehicle. Keeping it
+    first preserves it on exact score/confidence ties. Returning only the three
+    existing detection fields keeps internal scores out of the public response.
+    """
+    if not boxes_xyxy:
+        return main_payload
+    has_main = main_payload.get("bbox_xyxy") is not None
+    boxes = ([main_payload["bbox_xyxy"]] if has_main else []) + list(boxes_xyxy)
+    confidences = ([main_payload["confidence"]] if has_main else []) + list(confs)
+    best, _ = _pick_main_car_xyxy(
+        boxes, confidences, img_w, img_h, vertical_center_weight,
+        horizontal_center_weight=horizontal_center_weight,
+        vertical_center_sigma=vertical_center_sigma,
+        vertical_center_target=vertical_center_target,
+        vertical_center_floor=vertical_center_floor,
+        operator_target_x=operator_target_x,
+    )
+    if has_main and best == 0:
+        return main_payload
+    box = list(map(float, boxes[best]))
+    return {"bbox_xyxy": box, "confidence": float(confidences[best]),
+            "wraps_x": _bbox_metrics(*box, img_w, img_h)["wraps_x"]}
+
+
 def _vertical_overlap_ratio(a_bbox, b_bbox) -> float:
     """Measure vertical overlap between two bboxes.
 

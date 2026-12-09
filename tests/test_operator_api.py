@@ -73,6 +73,7 @@ def test_operator_is_enabled_by_default_and_uses_independent_inference_settings(
         [_result([CENTER, LARGER_RIGHT])],
         [_result([OPERATOR_LEFT], class_id=0)],
         [_result([], class_id=0)],
+        [_result([])],
     ]
     with patch.object(service.model, "predict", side_effect=predictions) as predict:
         payload = _post_one(client, endpoint, image_bytes, vehicle_options)
@@ -80,12 +81,14 @@ def test_operator_is_enabled_by_default_and_uses_independent_inference_settings(
     assert payload["bbox_xyxy"] == CENTER
     assert payload["operator_prior_applied"] is True
     assert payload["status"] == "selected"
-    assert predict.call_count == 3
-    vehicle_call, original_person_call, rolled_person_call = predict.call_args_list
+    assert predict.call_count == 4
+    vehicle_call, original_person_call, rolled_person_call, crop_call = predict.call_args_list
     assert vehicle_call.kwargs["classes"] == [2, 5, 7]
     assert vehicle_call.kwargs["imgsz"] == vehicle_options.get("imgsz", 1920)
     assert vehicle_call.kwargs["conf"] == vehicle_options.get("conf", 0.25)
     assert vehicle_call.kwargs["max_det"] == vehicle_options.get("max_det", 300)
+    for key in ("classes", "imgsz", "conf", "max_det"):
+        assert crop_call.kwargs[key] == vehicle_call.kwargs[key]
     for call in (original_person_call, rolled_person_call):
         assert call.kwargs["classes"] == [0]
         assert call.kwargs["imgsz"] == 1280
@@ -131,9 +134,10 @@ def test_rolled_person_direction_is_mapped_back_before_seam_vehicle_comparison(
         [_result([], class_id=0)],
         [_result([rolled_person], class_id=0)],
         [_result([rolled_vehicle])],
+        [_result([])],
     ]) as predict:
         payload = _post_one(client, endpoint, image_bytes)
-    assert predict.call_count == 4
+    assert predict.call_count == 5
     assert predict.call_args_list[-1].kwargs["classes"] == [2, 5, 7]
     assert payload["bbox_xyxy"] == [1800, 460, 180, 660]
     assert payload["wraps_x"] is True
@@ -207,6 +211,7 @@ def test_mixed_batch_preserves_order_profiles_and_operator_state_across_chunks(
     uploads += [("shot_types", (None, shot_type)) for shot_type in shot_types]
     with patch.object(service.model, "predict", side_effect=[
         [vehicles], [_result([OPERATOR_LEFT], class_id=0)], [_result([], class_id=0)],
+        [_result([])],
         [vehicles, vehicles],
         [_result([], class_id=0)], [_result([], class_id=0)],
         [_result([], class_id=0)], [_result([], class_id=0)],
@@ -236,7 +241,10 @@ def test_mixed_batch_preserves_order_profiles_and_operator_state_across_chunks(
     ]
     vehicle_calls = [call for call in predict.call_args_list if call.kwargs["classes"] == [2, 5, 7]]
     person_calls = [call for call in predict.call_args_list if call.kwargs["classes"] == [0]]
-    assert [len(call.kwargs["source"]) for call in vehicle_calls] == [1, 2]
+    batch_calls = [call for call in vehicle_calls if isinstance(call.kwargs["source"], list)]
+    crop_calls = [call for call in vehicle_calls if isinstance(call.kwargs["source"], np.ndarray)]
+    assert [len(call.kwargs["source"]) for call in batch_calls] == [1, 2]
+    assert len(crop_calls) == 1
     assert len(person_calls) == 6
 
 

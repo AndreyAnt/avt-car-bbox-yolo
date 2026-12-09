@@ -5,7 +5,11 @@ vans and trucks, with defaults tuned for raw exterior 360-degree panoramas.
 The service uses YOLO for vehicle detection, ranks candidates by visible area
 with bounded vertical-position and operator-direction priorities, and includes a
 roll-verification pass for cars split across the left/right edge of an
-equirectangular projection.
+equirectangular projection. Version 0.1.24 adds a closer vehicle-detection pass
+on a region of 2:1 panoramas when an operator direction is available.
+
+For the changes, migration notes and capture validation results in Russian,
+see [the 0.1.24 handoff](docs/crop-refinement-ru.md).
 
 ## What It Returns
 
@@ -40,6 +44,8 @@ app.py                    FastAPI app, YOLO loading, API schemas, endpoints
 car_detection_logic.py    Pure bbox ranking and roll-verification logic
 findCar.sh                Runpod helper script for one image
 tests/                    Pure detection logic and API regression tests
+scripts/                  Cached replay and real-model capture validation
+docs/                     Release and migration notes
 requirements.txt          Runtime dependencies
 requirements-test.txt     Lightweight test dependencies
 requirements-dev.txt      Runtime plus test dependencies
@@ -101,7 +107,18 @@ examples/runpod_outputs/c_pack_v2
 
 The intentionally excluded cases are `b06`, `b07`, and `c06`, because those
 images represent ambiguous or unusual placement cases that should not anchor the
-normal edge-case expectations.
+older Runpod edge-case expectations. The new capture fixture independently
+includes **every** frame in its four captures, including unresolved failures.
+
+Replay the recorded model outputs without photographs or model dependencies:
+
+```bash
+python scripts/replay_capture_validation.py
+```
+
+The tracked fixture contains 128 exterior cases and 38 explicit `other` cases.
+The API contract test freezes v0.1.23 parameter defaults and response schemas;
+documentation and version examples are excluded from that comparison.
 
 ## Running Locally
 
@@ -181,7 +198,7 @@ Returns model and container metadata:
 {
   "ok": true,
   "model_ready": true,
-  "app_version": "0.1.23",
+  "app_version": "0.1.24",
   "model": "yolov8n.pt",
   "vehicle_class_ids": [2, 5, 7],
   "car_class_ids": [2, 5, 7]
@@ -225,7 +242,7 @@ Response:
     "w": 6080,
     "h": 3040
   },
-  "app_version": "0.1.23",
+  "app_version": "0.1.24",
   "bbox_xyxy": [
     5503.612548828125,
     1325.8834228515625,
@@ -394,6 +411,52 @@ operator bonus and was disabled in the validated operator configuration. A
 nonzero value applies `1 + horizontal_center_weight * clamp(1 - 4 * dx, 0, 1)`,
 where `dx` is circular distance to the nearest center/seam anchor.
 
+Rescoring the same recorded detections with the current crop pipeline selected
+the correct vehicle in **99/100 RAW frames with weight 0**, versus **98/100 with
+weight 1**. On Santa Fe `b8`, weight 1 promotes a wrong seam detection. Setting
+this weight to 0 leaves the separate operator-direction bonus enabled. These
+are results on the available captures, not a guarantee for unseen panoramas.
+
+### Additional Vehicle Detection on a Crop (0.1.24)
+
+After the original and optional verified seam passes, a panorama with a valid
+operator direction gets one additional vehicle pass on a half-width,
+half-height region. X is centered on that direction; Y uses the same shot
+profile. A region crossing the seam concatenates the right and left segments.
+Vehicle inference uses the request's existing `imgsz`, `conf`, `max_det` and
+vehicle classes, so the vehicle occupies more of the model input.
+
+Crop detections are mapped to **original-image pixel coordinates before
+scoring**. They compete with the existing winner using the same area, Y and
+operator score. The original winner, including a verified seam car, stays in
+the pool; exact score/confidence ties keep it. No crop coordinates or internal
+scores are added to the response.
+
+The additional pass requires a 2:1 image (one-pixel rounding tolerance) and an
+available operator direction. This aspect ratio is an input convention, not a
+projection classifier. No person, disabled `operator_prior`, or a different
+aspect ratio means no crop. If the first vehicle pass finds nothing, the
+existing pipeline does not detect people and therefore cannot try a crop.
+An empty or failed crop inference retains the original result; inference
+failures are logged. `roll_verify` controls only the vehicle seam pass.
+
+### Migration from 0.1.23
+
+Deploy 0.1.24 with the same weights. No endpoint, multipart field, query
+parameter, default, or response schema changes are needed. `status`,
+`operator_prior_applied`, and `skip_reason` already exist in 0.1.23 and keep the
+same meaning. Only `app_version` and the selected bbox/confidence may change.
+`skip_reason` stays absent for exterior results; `image_size` is null only for
+an explicit `other` skip. The additional pass is automatic for eligible inputs.
+
+Fresh production inference on all 166 available files reproduced the audited
+references exactly. RAW vehicle identity: BMW **48/48**, Santa Fe **28/28**,
+Challenger **23/24** (previously **21/24**). Challenger `b06` and `d12` are
+recovered; `d06` still has no usable target detection. All 38 `other` files skip
+inference. Non-2:1 previews retain their previous boxes (24/28 identities).
+Correct identity does not guarantee full coverage of open doors or panels;
+see the handoff for the remaining bbox limitations and reproduction commands.
+
 ### Skipped and Empty Results
 
 Shots explicitly marked `other` are skipped before image decoding or any YOLO
@@ -403,7 +466,7 @@ inference. They return no overlay, even when `draw_output=true`:
 {
   "filename": "interior.jpg",
   "image_size": null,
-  "app_version": "0.1.23",
+  "app_version": "0.1.24",
   "status": "skipped",
   "skip_reason": "other",
   "bbox_xyxy": null,
@@ -437,7 +500,7 @@ coordinate convention are unchanged. Before switching a caller:
 3. Handle `status=skipped` without expecting image dimensions or an overlay.
    Continue to handle `not_detected` and per-file errors. No-person images remain
    eligible for detection and receive no direction bonus.
-4. After deployment, verify `/health` reports `app_version: "0.1.23"`.
+4. After deployment, verify `/health` reports `app_version: "0.1.24"`.
 
 An exterior request with a known high camera position is:
 
@@ -447,8 +510,9 @@ curl -X POST "http://localhost:8000/detect?shot_type=a" \
 ```
 
 Vehicle inference now defaults to **1920**, while operator inference uses 1280.
-A default exterior request can perform up to four inference passes: original
-and seam verification for vehicles, plus original and half-roll for people.
+A default exterior request can perform up to five inference passes: original
+and seam verification for vehicles, original and half-roll for people, and
+the additional vehicle crop introduced in 0.1.24.
 For 120-megapixel panoramas, use `chunk_size=1` to limit decoded-image memory;
 measure latency and memory on the deployment host before sizing capacity.
 Returned coordinates always use the uploaded image's pixel dimensions.
@@ -496,6 +560,8 @@ The detection flow is:
 7. Compare verified cars with the first-pass winner using the same original
    operator direction, Y profile, and score. A seam car does not automatically
    replace the main car; exact score/confidence ties retain the first selection.
+8. For eligible 2:1 panoramas, detect vehicles in the operator-directed crop,
+   map its boxes back to the original image, and compare them with that winner.
 
 Operator half-roll detection is independent of `roll_verify`, which controls
 vehicle seam verification. This prevents the seam location from splitting the
@@ -591,14 +657,14 @@ docker run --rm --gpus all -p 8000:8000 antropov/avt-car-bbox-yolo:gpu-local
 Build a release tag for the default CPU image:
 
 ```bash
-docker build -t antropov/avt-car-bbox-yolo:0.1.23 .
+docker build -t antropov/avt-car-bbox-yolo:0.1.24 .
 ```
 
 Push:
 
 ```bash
-docker push antropov/avt-car-bbox-yolo:0.1.23
-docker tag antropov/avt-car-bbox-yolo:0.1.23 antropov/avt-car-bbox-yolo:latest
+docker push antropov/avt-car-bbox-yolo:0.1.24
+docker tag antropov/avt-car-bbox-yolo:0.1.24 antropov/avt-car-bbox-yolo:latest
 docker push antropov/avt-car-bbox-yolo:latest
 ```
 
@@ -610,7 +676,7 @@ The API reports its app version in both `/health` and detection responses:
 
 ```json
 {
-  "app_version": "0.1.23"
+  "app_version": "0.1.24"
 }
 ```
 

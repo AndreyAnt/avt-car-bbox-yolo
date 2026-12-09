@@ -7,7 +7,7 @@
             "count": 2,
             "items": [
               {
-                "app_version": "0.1.23",
+                "app_version": "0.1.24",
                 "bbox_xyxy": [
                   5503.612548828125,
                   1325.8834228515625,
@@ -150,7 +150,7 @@
       "DetectionResponse": {
         "examples": [
           {
-            "app_version": "0.1.23",
+            "app_version": "0.1.24",
             "bbox_xyxy": [
               5503.612548828125,
               1325.8834228515625,
@@ -168,7 +168,7 @@
             "wraps_x": true
           },
           {
-            "app_version": "0.1.23",
+            "app_version": "0.1.24",
             "filename": "empty-parking.jpg",
             "image_size": {
               "h": 960,
@@ -183,7 +183,7 @@
           "app_version": {
             "description": "Application version served by this container.",
             "examples": [
-              "0.1.23"
+              "0.1.24"
             ],
             "title": "App Version",
             "type": "string"
@@ -345,7 +345,7 @@
       "HealthResponse": {
         "examples": [
           {
-            "app_version": "0.1.23",
+            "app_version": "0.1.24",
             "car_class_ids": [
               2,
               5,
@@ -365,7 +365,7 @@
           "app_version": {
             "description": "Application version served by this container.",
             "examples": [
-              "0.1.23"
+              "0.1.24"
             ],
             "title": "App Version",
             "type": "string"
@@ -522,7 +522,7 @@
   "info": {
     "description": "Detects the main vehicle bounding box in regular and 360 panorama photos, with defaults tuned for raw exterior panoramas and a bounded operator-direction bonus. Cars, trucks and buses are always included; vans use these categories in the bundled model. Horizontal panorama seam boxes are represented with `wraps_x=true` and may return `bbox_xyxy[2] < bbox_xyxy[0]`.",
     "title": "AVT Car Bounding Box YOLO API",
-    "version": "0.1.23"
+    "version": "0.1.24"
   },
   "openapi": "3.1.0",
   "paths": {
