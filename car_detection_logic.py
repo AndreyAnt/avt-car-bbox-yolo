@@ -5,6 +5,14 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 DEFAULT_VERTICAL_CENTER_WEIGHT = 1.0
 DEFAULT_HORIZONTAL_CENTER_WEIGHT = 1.0
 DEFAULT_VERTICAL_CENTER_SIGMA = 0.035
+DEFAULT_PANORAMA_HORIZONTAL_CENTER_WEIGHT = 0.0
+DEFAULT_VERTICAL_CENTER_FLOOR = 0.35
+SHOT_VERTICAL_CENTERS = {"a": 0.65, "b": 0.56, "c": 0.49, "d": 0.535}
+OPERATOR_IMGSZ = 1280
+OPERATOR_CONF = 0.25
+OPERATOR_CENTER_WEIGHT = 4.0
+OPERATOR_CENTER_SIGMA = 0.125
+OPERATOR_ANCHOR_BLEND = 0.25
 VEHICLE_CLASS_NAMES = frozenset({"car", "truck", "bus", "van"})
 SEAM_EDGE_FRACTION = 0.03
 SEAM_MIN_EDGE_AREA_FRACTION = 0.004
@@ -23,6 +31,62 @@ def _vehicle_class_ids(model_names: Mapping[int, str]) -> List[int]:
     if not class_ids:
         raise ValueError("Model has no supported vehicle classes (car, truck, bus, van)")
     return class_ids
+
+
+def _person_class_ids(model_names: Mapping[int, str]) -> List[int]:
+    """Resolve person categories without assuming COCO class IDs.
+
+    Models without a person class can still detect vehicles; their operator
+    inference is skipped and selection receives no operator-direction bonus.
+    """
+    return sorted(i for i, name in model_names.items() if name == "person")
+
+
+def _operator_target_x(
+    person_passes: Sequence[Mapping[str, Any]],
+    img_w: int,
+    img_h: int,
+) -> Optional[float]:
+    """Infer a normalized target heading from the tallest detected person.
+
+    Each pass contains native, non-wrapped `boxes`, `confs`, and its horizontal
+    `shift` in pixels. Centers are mapped to the original panorama before the
+    opposite heading is blended 25% toward its offset from the nearest center
+    or seam anchor. Equal-height detections keep the earlier pass/candidate.
+    This is a geometric cue, not identification of the photographer. Missing
+    or invalid person detections produce None, which disables the bonus.
+    """
+    if img_w <= 0 or img_h <= 0:
+        return None
+    tallest_height = 0.0
+    person_x = None
+    for prediction in person_passes:
+        try:
+            shift = float(prediction.get("shift", 0))
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(shift):
+            continue
+        for box, confidence in zip(prediction.get("boxes", ()), prediction.get("confs", ())):
+            try:
+                x1, y1, x2, y2 = map(float, box)
+                confidence = float(confidence)
+            except (TypeError, ValueError):
+                continue
+            if not all(math.isfinite(v) for v in (x1, y1, x2, y2, confidence)):
+                continue
+            if confidence < OPERATOR_CONF or confidence > 1.0 or x2 <= x1 or y2 <= y1:
+                continue
+            height = (y2 - y1) / img_h
+            if height > tallest_height:
+                tallest_height = height
+                person_x = ((x1 + x2) / 2.0 - shift) % img_w / img_w
+    if person_x is None:
+        return None
+    opposite = (person_x + 0.5) % 1.0
+    anchor = 0.5 if math.cos(2.0 * math.pi * person_x) >= 0.0 else 0.0
+    offset = (opposite - anchor + 0.5) % 1.0 - 0.5
+    return (anchor + OPERATOR_ANCHOR_BLEND * offset) % 1.0
 
 
 def _clamp(value: float, low: float, high: float) -> float:
@@ -82,28 +146,40 @@ def _main_car_score(
     img_w: Optional[int] = None,
     horizontal_center_weight: float = DEFAULT_HORIZONTAL_CENTER_WEIGHT,
     vertical_center_sigma: Optional[float] = DEFAULT_VERTICAL_CENTER_SIGMA,
+    vertical_center_target: float = 0.5,
+    vertical_center_floor: float = 0.0,
+    operator_target_x: Optional[float] = None,
 ) -> float:
     """Combine visible area with configurable raw-panorama position priors.
 
-    At the image mid-height the area multiplier is `1 + vertical_center_weight`;
-    it decreases linearly toward 1 at the top and bottom. The Gaussian
-    attenuates scores away from mid-height, with sigma measured as a fraction of
-    image height. The horizontal bonus peaks equally at the image center
+    At the requested vertical center the area multiplier is
+    `1 + vertical_center_weight`; it decreases linearly with distance from that
+    center. The Gaussian attenuates scores down to `vertical_center_floor`, with
+    sigma and the target measured as fractions of image height. Defaults retain
+    the previous mid-height Gaussian with no floor. The horizontal bonus peaks equally at the image center
     and panorama seam, falling to zero at quarter-width positions. It requires
     coordinates in the original image, including a circular center for wrapped
     boxes. Raw-panorama priors are enabled by default. Callers can explicitly
     disable them with horizontal weight zero and sigma None; a vertical weight
-    of zero then restores area-only ranking.
+    of zero then restores area-only ranking when no operator target is supplied.
+    An operator target adds a bounded 1x..5x circular-heading multiplier. None
+    leaves the score unchanged; this target must use original image coordinates.
     """
     if img_h <= 0:
         return 0.0
-    center_distance = _clamp(abs(2.0 * metrics["center_xy"][1] / img_h - 1.0), 0.0, 1.0)
+    if not math.isfinite(vertical_center_target) or not 0.0 <= vertical_center_target <= 1.0:
+        raise ValueError("vertical_center_target must be finite and between 0 and 1")
+    if not math.isfinite(vertical_center_floor) or not 0.0 <= vertical_center_floor <= 1.0:
+        raise ValueError("vertical_center_floor must be finite and between 0 and 1")
+    center_distance = _clamp(
+        abs(2.0 * metrics["center_xy"][1] / img_h - 2.0 * vertical_center_target), 0.0, 1.0,
+    )
     score = float(metrics["area"]) * (1.0 + vertical_center_weight * (1.0 - center_distance))
     if vertical_center_sigma is not None:
         if not math.isfinite(vertical_center_sigma) or vertical_center_sigma <= 0.0:
             raise ValueError("vertical_center_sigma must be finite and positive")
-        offset = (metrics["center_xy"][1] / img_h - 0.5) / vertical_center_sigma
-        score *= math.exp(-0.5 * offset * offset)
+        offset = (metrics["center_xy"][1] / img_h - vertical_center_target) / vertical_center_sigma
+        score *= vertical_center_floor + (1.0 - vertical_center_floor) * math.exp(-0.5 * offset * offset)
     if horizontal_center_weight != 0.0:
         if img_w is None or img_w <= 0:
             raise ValueError("Positive img_w is required for horizontal centering")
@@ -111,6 +187,15 @@ def _main_car_score(
         distance = min(center_x, abs(center_x - 0.5), 1.0 - center_x)
         bonus = _clamp(1.0 - 4.0 * distance, 0.0, 1.0)
         score *= 1.0 + horizontal_center_weight * bonus
+    if operator_target_x is not None:
+        if not math.isfinite(operator_target_x):
+            raise ValueError("operator_target_x must be finite")
+        if img_w is None or img_w <= 0:
+            raise ValueError("Positive img_w is required for operator direction")
+        center_x = (metrics["center_xy"][0] / img_w) % 1.0
+        delta = abs(center_x - operator_target_x % 1.0)
+        distance = min(delta, 1.0 - delta)
+        score *= 1.0 + OPERATOR_CENTER_WEIGHT * math.exp(-0.5 * (distance / OPERATOR_CENTER_SIGMA) ** 2)
     return score
 
 
@@ -123,6 +208,9 @@ def _rank_car_candidates_xyxy(
     *,
     horizontal_center_weight: float = DEFAULT_HORIZONTAL_CENTER_WEIGHT,
     vertical_center_sigma: Optional[float] = DEFAULT_VERTICAL_CENTER_SIGMA,
+    vertical_center_target: float = 0.5,
+    vertical_center_floor: float = 0.0,
+    operator_target_x: Optional[float] = None,
 ) -> List[Tuple[int, float]]:
     """Rank YOLO car detections by likely main-car priority.
 
@@ -147,6 +235,9 @@ def _rank_car_candidates_xyxy(
             metrics, img_h, vertical_center_weight, img_w=img_w,
             horizontal_center_weight=horizontal_center_weight,
             vertical_center_sigma=vertical_center_sigma,
+            vertical_center_target=vertical_center_target,
+            vertical_center_floor=vertical_center_floor,
+            operator_target_x=operator_target_x,
         )))
 
     return sorted(
@@ -165,6 +256,9 @@ def _pick_main_car_xyxy(
     *,
     horizontal_center_weight: float = DEFAULT_HORIZONTAL_CENTER_WEIGHT,
     vertical_center_sigma: Optional[float] = DEFAULT_VERTICAL_CENTER_SIGMA,
+    vertical_center_target: float = 0.5,
+    vertical_center_floor: float = 0.0,
+    operator_target_x: Optional[float] = None,
 ) -> Tuple[int, float]:
     """Return the top-ranked car index and its confidence.
 
@@ -175,6 +269,9 @@ def _pick_main_car_xyxy(
         boxes_xyxy, confs, img_w, img_h, vertical_center_weight,
         horizontal_center_weight=horizontal_center_weight,
         vertical_center_sigma=vertical_center_sigma,
+        vertical_center_target=vertical_center_target,
+        vertical_center_floor=vertical_center_floor,
+        operator_target_x=operator_target_x,
     )
     best_i = ranked[0][0]
     return best_i, float(confs[best_i])
@@ -391,6 +488,9 @@ def _select_verified_rolled_candidate(
     vertical_center_weight: float = DEFAULT_VERTICAL_CENTER_WEIGHT,
     horizontal_center_weight: float = DEFAULT_HORIZONTAL_CENTER_WEIGHT,
     vertical_center_sigma: Optional[float] = DEFAULT_VERTICAL_CENTER_SIGMA,
+    vertical_center_target: float = 0.5,
+    vertical_center_floor: float = 0.0,
+    operator_target_x: Optional[float] = None,
 ) -> Optional[Dict[str, Any]]:
     """Pick the best rolled-pass detection that confirms a seam-wrapped car.
 
@@ -417,6 +517,9 @@ def _select_verified_rolled_candidate(
                 main_metrics, img_h, vertical_center_weight, img_w=img_w,
                 horizontal_center_weight=horizontal_center_weight,
                 vertical_center_sigma=vertical_center_sigma,
+                vertical_center_target=vertical_center_target,
+                vertical_center_floor=vertical_center_floor,
+                operator_target_x=operator_target_x,
             ),
             float(main_candidate["confidence"]),
         )
@@ -445,6 +548,9 @@ def _select_verified_rolled_candidate(
                 mapped_metrics, img_h, vertical_center_weight, img_w=img_w,
                 horizontal_center_weight=horizontal_center_weight,
                 vertical_center_sigma=vertical_center_sigma,
+                vertical_center_target=vertical_center_target,
+                vertical_center_floor=vertical_center_floor,
+                operator_target_x=operator_target_x,
             ),
             float(rolled_candidate["confidence"]),
         )

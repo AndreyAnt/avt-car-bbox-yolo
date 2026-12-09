@@ -44,11 +44,21 @@ ping_max_time=${RUNPOD_PING_MAX_TIME_SECONDS:-10}
 candidate_limit=${RUNPOD_CANDIDATE_LIMIT:-10}
 draw_suggestions=${RUNPOD_DRAW_SUGGESTIONS:-false}
 max_det=${RUNPOD_MAX_DET:-300}
-imgsz=${RUNPOD_IMGSZ:-1280}
+imgsz=${RUNPOD_IMGSZ:-1920}
 roll_verify=${RUNPOD_ROLL_VERIFY:-true}
 vertical_center_weight=${RUNPOD_VERTICAL_CENTER_WEIGHT:-1.0}
-horizontal_center_weight=${RUNPOD_HORIZONTAL_CENTER_WEIGHT:-1.0}
+horizontal_center_weight=${RUNPOD_HORIZONTAL_CENTER_WEIGHT:-0.0}
 vertical_center_sigma=${RUNPOD_VERTICAL_CENTER_SIGMA:-0.035}
+operator_prior=${RUNPOD_OPERATOR_PRIOR:-true}
+shot_type=${RUNPOD_SHOT_TYPE:-b}
+
+case "$shot_type" in
+  a|b|c|d|other) ;;
+  *)
+    print "RUNPOD_SHOT_TYPE must be a, b, c, d, or other." >&2
+    exit 1
+    ;;
+esac
 
 input_filename=${input_image:t}
 input_stem=${input_filename:r}
@@ -102,9 +112,9 @@ while true; do
 done
 
 print "Worker is ready. Sending $input_filename for detection."
-print "Detection options: candidate_limit=$candidate_limit draw_suggestions=$draw_suggestions max_det=$max_det imgsz=$imgsz roll_verify=$roll_verify vertical_center_weight=$vertical_center_weight horizontal_center_weight=$horizontal_center_weight vertical_center_sigma=$vertical_center_sigma"
+print "Detection options: candidate_limit=$candidate_limit draw_suggestions=$draw_suggestions max_det=$max_det imgsz=$imgsz roll_verify=$roll_verify vertical_center_weight=$vertical_center_weight horizontal_center_weight=$horizontal_center_weight vertical_center_sigma=$vertical_center_sigma operator_prior=$operator_prior shot_type=$shot_type"
 
-detect_url="$base_url/detect?draw_output=true&candidate_limit=$candidate_limit&draw_suggestions=$draw_suggestions&max_det=$max_det&imgsz=$imgsz&roll_verify=$roll_verify&vertical_center_weight=$vertical_center_weight&horizontal_center_weight=$horizontal_center_weight&vertical_center_sigma=$vertical_center_sigma"
+detect_url="$base_url/detect?draw_output=true&candidate_limit=$candidate_limit&draw_suggestions=$draw_suggestions&max_det=$max_det&imgsz=$imgsz&roll_verify=$roll_verify&vertical_center_weight=$vertical_center_weight&horizontal_center_weight=$horizontal_center_weight&vertical_center_sigma=$vertical_center_sigma&operator_prior=$operator_prior&shot_type=$shot_type"
 
 curl_metrics=$(
   curl --http1.1 -sS -H "Expect:" \
@@ -124,6 +134,9 @@ if [[ "$http_code" != "200" ]]; then
   exit 1
 fi
 
+cp "$tmp_json" "$json_output_path"
+print "Saved response JSON to $json_output_path"
+
 python3 - "$tmp_json" "$output_path" <<'PY'
 import base64
 import json
@@ -135,15 +148,15 @@ output_path = Path(sys.argv[2])
 
 payload = json.loads(json_path.read_text())
 
+if payload.get("status") == "skipped":
+    print(f"Skipped {payload.get('skip_reason', 'shot type')}; no output image was generated.")
+    raise SystemExit(0)
+
 image_b64 = payload.get("output_image_base64")
 if not image_b64:
     detail = payload.get("detail") or payload
     raise SystemExit(f"Missing output_image_base64 in response: {detail}")
 
 output_path.write_bytes(base64.b64decode(image_b64))
-print(output_path)
+print(f"Saved output image to {output_path}")
 PY
-
-print "Saved output image to $output_path"
-cp "$tmp_json" "$json_output_path"
-print "Saved response JSON to $json_output_path"

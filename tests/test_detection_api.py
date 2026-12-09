@@ -44,14 +44,14 @@ class DetectionAPITests(unittest.TestCase):
         field = "files" if endpoint == "/detect-batch" else "file"
         with patch.object(self.service.model, "predict", side_effect=predictions) as predict:
             response = self.client.post(
-                endpoint, params=params,
+                endpoint, params={"operator_prior": "false", **params},
                 files=[(field, ("parking.png", self.image_bytes, "image/png"))],
             )
         self.assertEqual(response.status_code, 200, response.text)
         self.assertEqual(predict.call_count, len(predictions))
         for call in predict.call_args_list:
             self.assertEqual(call.kwargs["classes"], [2, 5, 7])
-            self.assertEqual(call.kwargs["imgsz"], params.get("imgsz", 1280))
+            self.assertEqual(call.kwargs["imgsz"], params.get("imgsz", 1920))
         payload = response.json()
         return payload["items"][0] if endpoint == "/detect-batch" else payload
 
@@ -111,7 +111,7 @@ class DetectionAPITests(unittest.TestCase):
                 with patch.object(self.service.model, "predict", side_effect=[results[:2], results[2:]]) as predict:
                     response = self.client.post(
                         "/detect-batch",
-                        params={"vertical_center_weight": weight, "roll_verify": "false", "chunk_size": 2,
+                        params={"vertical_center_weight": weight, "roll_verify": "false", "chunk_size": 2, "operator_prior": "false",
                                 "horizontal_center_weight": 0, "vertical_center_sigma": 0.5},
                         files=[("files", (f"parking-{i}.png", self.image_bytes, "image/png")) for i in range(3)],
                     )
@@ -146,14 +146,14 @@ class DetectionAPITests(unittest.TestCase):
         quarter = [200, 400, 800, 600]
         center = [750, 400, 1250, 600]
         foreground = [500, 500, 1500, 800]
-        raw_preset = {"imgsz": 1280, "horizontal_center_weight": 1,
+        raw_preset = {"imgsz": 1920, "horizontal_center_weight": 0,
                       "vertical_center_sigma": 0.035}
         for endpoint in ("/detect", "/detect-batch"):
             with self.subTest(endpoint=endpoint):
                 implicit = self._post(endpoint, [[_result([quarter, center, foreground])]], {})
                 explicit = self._post(endpoint, [[_result([quarter, center, foreground])]], raw_preset)
                 self.assertEqual(implicit, explicit)
-                self.assertEqual(implicit["bbox_xyxy"], center)
+                self.assertEqual(implicit["bbox_xyxy"], foreground)
 
     def test_raw_defaults_match_explicit_preset_during_seam_verification(self):
         main = [200, 400, 800, 600]
@@ -164,20 +164,20 @@ class DetectionAPITests(unittest.TestCase):
                 implicit = self._post(endpoint, [[_result([main, edge])], [_result([rolled])]], {})
                 explicit = self._post(
                     endpoint, [[_result([main, edge])], [_result([rolled])]],
-                    {"imgsz": 1280, "horizontal_center_weight": 1, "vertical_center_sigma": 0.035},
+                    {"imgsz": 1920, "horizontal_center_weight": 0, "vertical_center_sigma": 0.035},
                 )
                 self.assertEqual(implicit, explicit)
-                self.assertEqual(implicit["bbox_xyxy"], [1800, 400, 200, 600])
-                self.assertTrue(implicit["wraps_x"])
+                self.assertEqual(implicit["bbox_xyxy"], main)
+                self.assertFalse(implicit["wraps_x"])
 
     def test_panorama_defaults_can_be_overridden_on_both_endpoints(self):
-        quarter = [200, 400, 800, 600]
-        center = [750, 400, 1250, 600]
-        foreground = [500, 500, 1500, 800]
+        quarter = [200, 460, 800, 660]
+        center = [750, 460, 1250, 660]
+        foreground = [500, 650, 1500, 850]
         for endpoint in ("/detect", "/detect-batch"):
             for params, boxes, expected in (
-                ({}, [quarter, center], center),
-                ({"horizontal_center_weight": 0, "imgsz": 640}, [quarter, center], quarter),
+                ({}, [quarter, center], quarter),
+                ({"horizontal_center_weight": 1, "imgsz": 640}, [quarter, center], center),
                 ({}, [foreground, center], center),
                 ({"vertical_center_sigma": 0.5, "imgsz": 960}, [foreground, center], foreground),
             ):
@@ -206,11 +206,11 @@ class DetectionAPITests(unittest.TestCase):
         with patch.object(self.service.model, "predict", side_effect=[predictions[:2], predictions[2:]]):
             response = self.client.post(
                 "/detect-batch",
-                params={"roll_verify": "false", "chunk_size": 2},
+                params={"roll_verify": "false", "chunk_size": 2, "operator_prior": "false"},
                 files=[("files", (f"pano-{i}.png", self.image_bytes, "image/png")) for i in range(3)],
             )
         self.assertEqual(response.status_code, 200, response.text)
-        self.assertEqual([item["bbox_xyxy"] for item in response.json()["items"]], [center] * 3)
+        self.assertEqual([item["bbox_xyxy"] for item in response.json()["items"]], [foreground] * 3)
 
     def test_both_endpoints_reject_invalid_panorama_priors(self):
         for endpoint in ("/detect", "/detect-batch"):
@@ -274,7 +274,8 @@ class DetectionAPITests(unittest.TestCase):
         self.assertEqual(response.json()["car_class_ids"], [2, 5, 7])
 
     def test_openapi_and_python_options_expose_raw_defaults(self):
-        expected = {"imgsz": 1280, "horizontal_center_weight": 1.0, "vertical_center_sigma": 0.035}
+        expected = {"imgsz": 1920, "horizontal_center_weight": 0.0, "vertical_center_sigma": 0.035,
+                    "operator_prior": True, "shot_type": "b"}
         for options_class in (self.service.DetectionOptions, self.service.BatchDetectionOptions):
             options = options_class().model_dump()
             self.assertEqual({name: options[name] for name in expected}, expected)
@@ -288,9 +289,13 @@ class DetectionAPITests(unittest.TestCase):
         try:
             with patch.object(self.service.model, "predict") as predict:
                 self.service.warm_up_model()
-            self.assertEqual(predict.call_args.kwargs["classes"], [2, 5, 7])
-            self.assertEqual(predict.call_args.kwargs["imgsz"], 1280)
-            self.assertEqual(predict.call_args.kwargs["source"].shape, (1280, 1280, 3))
+            self.assertEqual(predict.call_count, 2)
+            vehicle_call, person_call = predict.call_args_list
+            self.assertEqual(vehicle_call.kwargs["classes"], [2, 5, 7])
+            self.assertEqual(vehicle_call.kwargs["imgsz"], 1920)
+            self.assertEqual(vehicle_call.kwargs["source"].shape, (1920, 1920, 3))
+            self.assertEqual(person_call.kwargs["classes"], [0])
+            self.assertEqual(person_call.kwargs["imgsz"], 1280)
         finally:
             self.service.app.state.model_ready = was_ready
 

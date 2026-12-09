@@ -1,21 +1,27 @@
 import base64
 import io
 import os
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Annotated, Any, Dict, List, Literal, Optional, Tuple, Union
 
 import numpy as np
 from PIL import Image, ImageDraw, UnidentifiedImageError
-from fastapi import Depends, FastAPI, UploadFile, File, Query, HTTPException
+from fastapi import Depends, FastAPI, UploadFile, File, Form, Query, HTTPException
 from pydantic import BaseModel, ConfigDict, Field
 from ultralytics import YOLO
 
 from car_detection_logic import (
-    DEFAULT_HORIZONTAL_CENTER_WEIGHT,
+    DEFAULT_PANORAMA_HORIZONTAL_CENTER_WEIGHT,
+    DEFAULT_VERTICAL_CENTER_FLOOR,
     DEFAULT_VERTICAL_CENTER_SIGMA,
     DEFAULT_VERTICAL_CENTER_WEIGHT,
+    OPERATOR_CONF,
+    OPERATOR_IMGSZ,
+    SHOT_VERTICAL_CENTERS,
     _bbox_metrics,
     _candidate_payload,
     _find_seam_edge_candidates,
+    _operator_target_x,
+    _person_class_ids,
     _rank_car_candidates_xyxy,
     _select_verified_rolled_candidate,
     _vehicle_class_ids,
@@ -24,32 +30,47 @@ from car_detection_logic import (
 # Choose speed vs accuracy:
 # - yolov8n.pt: fastest
 # - yolov8s.pt: still fast, better accuracy
-APP_VERSION = "0.1.20"
+APP_VERSION = "0.1.23"
 MODEL_PATH = "yolov8n.pt"
-DEFAULT_IMGSZ = 1280
+DEFAULT_IMGSZ = 1920
 MAX_BATCH_FILES = 100
+ShotType = Literal["a", "b", "c", "d", "other"]
+SKIPPED_SHOT_TYPES = frozenset({"other"})
+SHOT_TYPE_DESCRIPTION = (
+    "Panorama type: a (high), b (standard), c (low), d (exterior with open doors, "
+    "hood or tailgate), or other (skip decoding and inference). Type d uses "
+    "its own expected bbox center Y of 0.535; b uses 0.56. Defaults to b. "
+    "Never inferred from the filename."
+)
+OPERATOR_PRIOR_DESCRIPTION = (
+    "Use the tallest detected person as an operator-direction cue. Enabled by "
+    "default; adds up to a 5x multiplier opposite the operator. If no person is "
+    "detected the multiplier is exactly 1. False skips person inference."
+)
 VERTICAL_CENTER_WEIGHT_DESCRIPTION = (
     "Strength of the bbox vertical-center bonus. 0 disables this bonus; "
-    "1 gives up to a 2x area multiplier at half the image height. "
+    "1 gives up to a 2x area multiplier at the expected height for shot_type. "
     "Other position priors are controlled separately."
 )
 HORIZONTAL_CENTER_WEIGHT_DESCRIPTION = (
     "Bonus for bbox centers near the panorama midpoint or horizontal seam. "
-    "Defaults to 1, adding up to a 2x multiplier; 0 disables it. Use for captures with known "
+    "Defaults to 0 (disabled); the operator-direction prior is controlled separately. Use for captures with known "
     "center/seam alignment; arbitrary panorama yaw changes this priority."
 )
 VERTICAL_CENTER_SIGMA_DESCRIPTION = (
     "Gaussian vertical-center prior, expressed as a fraction of image height. "
     "Defaults to 0.035. Smaller values favor a narrower band around "
-    "mid-height. Intended for level raw exterior panoramas, not perspective previews "
-    "or interior/detail shots. This setting was calibrated on one raw capture."
+    "the expected height for shot_type. The Gaussian multiplier is bounded "
+    "below at 0.35 to preserve the influence of vehicle area. Calibrated on "
+    "two raw exterior captures."
 )
 
 app = FastAPI(
     title="AVT Car Bounding Box YOLO API",
     description=(
         "Detects the main vehicle bounding box in regular and 360 panorama "
-        "photos, with defaults tuned for raw exterior panoramas. Cars, trucks and buses "
+        "photos, with defaults tuned for raw exterior panoramas and a bounded "
+        "operator-direction bonus. Cars, trucks and buses "
         "are always included; vans use these "
         "categories in the bundled model. Horizontal panorama seam boxes "
         "are represented with `wraps_x=true` "
@@ -61,8 +82,9 @@ app.state.model_ready = False
 
 model = YOLO(MODEL_PATH)
 
-# Always include all supported vehicle categories in every inference pass.
+# Vehicle passes always include every supported vehicle category; people use separate passes.
 VEHICLE_CLASS_IDS = _vehicle_class_ids(model.names)
+PERSON_CLASS_IDS = _person_class_ids(model.names)
 
 
 class ImageSizeResponse(BaseModel):
@@ -137,8 +159,10 @@ class DetectionOptions(BaseModel):
                     "draw_suggestions": False,
                     "roll_verify": True,
                     "vertical_center_weight": DEFAULT_VERTICAL_CENTER_WEIGHT,
-                    "horizontal_center_weight": DEFAULT_HORIZONTAL_CENTER_WEIGHT,
+                    "horizontal_center_weight": DEFAULT_PANORAMA_HORIZONTAL_CENTER_WEIGHT,
                     "vertical_center_sigma": DEFAULT_VERTICAL_CENTER_SIGMA,
+                    "shot_type": "b",
+                    "operator_prior": True,
                 }
             ]
         }
@@ -198,13 +222,15 @@ class DetectionOptions(BaseModel):
         examples=[DEFAULT_VERTICAL_CENTER_WEIGHT],
     )
     horizontal_center_weight: float = Field(
-        DEFAULT_HORIZONTAL_CENTER_WEIGHT, ge=0.0, le=4.0,
-        description=HORIZONTAL_CENTER_WEIGHT_DESCRIPTION, examples=[DEFAULT_HORIZONTAL_CENTER_WEIGHT, 0.0],
+        DEFAULT_PANORAMA_HORIZONTAL_CENTER_WEIGHT, ge=0.0, le=4.0,
+        description=HORIZONTAL_CENTER_WEIGHT_DESCRIPTION, examples=[DEFAULT_PANORAMA_HORIZONTAL_CENTER_WEIGHT, 1.0],
     )
     vertical_center_sigma: Optional[float] = Field(
         DEFAULT_VERTICAL_CENTER_SIGMA, ge=0.01, le=0.5,
         description=VERTICAL_CENTER_SIGMA_DESCRIPTION, examples=[DEFAULT_VERTICAL_CENTER_SIGMA],
     )
+    shot_type: ShotType = Field("b", description=SHOT_TYPE_DESCRIPTION)
+    operator_prior: bool = Field(True, description=OPERATOR_PRIOR_DESCRIPTION)
 
 
 class BatchDetectionOptions(DetectionOptions):
@@ -221,8 +247,10 @@ class BatchDetectionOptions(DetectionOptions):
                     "draw_suggestions": False,
                     "roll_verify": True,
                     "vertical_center_weight": DEFAULT_VERTICAL_CENTER_WEIGHT,
-                    "horizontal_center_weight": DEFAULT_HORIZONTAL_CENTER_WEIGHT,
+                    "horizontal_center_weight": DEFAULT_PANORAMA_HORIZONTAL_CENTER_WEIGHT,
                     "vertical_center_sigma": DEFAULT_VERTICAL_CENTER_SIGMA,
+                    "shot_type": "b",
+                    "operator_prior": True,
                 }
             ]
         }
@@ -253,6 +281,8 @@ class DetectionResponse(BaseModel):
                     ],
                     "confidence": 0.8547395467758179,
                     "wraps_x": True,
+                    "status": "selected",
+                    "operator_prior_applied": True,
                 },
                 {
                     "filename": "empty-parking.jpg",
@@ -261,14 +291,25 @@ class DetectionResponse(BaseModel):
                     "bbox_xyxy": None,
                     "confidence": None,
                     "wraps_x": False,
+                    "status": "not_detected",
+                    "operator_prior_applied": False,
                 },
             ]
         }
     )
 
     filename: Optional[str] = Field(None, description="Original uploaded filename.", examples=["b04.jpg"])
-    image_size: ImageSizeResponse = Field(..., description="Decoded input image size.")
+    image_size: Optional[ImageSizeResponse] = Field(..., description="Decoded input image size; null for skipped shots.")
     app_version: str = Field(..., description="Application version served by this container.", examples=[APP_VERSION])
+    status: Literal["selected", "not_detected", "skipped"] = Field(
+        ..., description="Whether a vehicle was selected, absent, or the shot was excluded by metadata.",
+    )
+    operator_prior_applied: bool = Field(
+        ..., description="True when a detected person supplied the direction bonus used for selection.",
+    )
+    skip_reason: Optional[Literal["other"]] = Field(
+        None, description="Shot type excluded before image decoding and inference.",
+    )
     bbox_xyxy: Optional[List[float]] = Field(
         None,
         description=(
@@ -330,6 +371,8 @@ class BatchDetectionResponse(BaseModel):
                             ],
                             "confidence": 0.8547395467758179,
                             "wraps_x": True,
+                            "status": "selected",
+                            "operator_prior_applied": True,
                         },
                         {
                             "filename": "broken.jpg",
@@ -371,8 +414,12 @@ def _result_to_payload(
     img_w: int,
     img_h: int,
     vertical_center_weight: float = DEFAULT_VERTICAL_CENTER_WEIGHT,
-    horizontal_center_weight: float = DEFAULT_HORIZONTAL_CENTER_WEIGHT,
+    horizontal_center_weight: float = DEFAULT_PANORAMA_HORIZONTAL_CENTER_WEIGHT,
     vertical_center_sigma: Optional[float] = DEFAULT_VERTICAL_CENTER_SIGMA,
+    *,
+    vertical_center_target: float = SHOT_VERTICAL_CENTERS["b"],
+    vertical_center_floor: float = DEFAULT_VERTICAL_CENTER_FLOOR,
+    operator_target_x: Optional[float] = None,
 ) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
     if result.boxes is None or len(result.boxes) == 0:
         return {"bbox_xyxy": None, "confidence": None, "wraps_x": False}, []
@@ -384,6 +431,8 @@ def _result_to_payload(
     ranked = _rank_car_candidates_xyxy(
         xyxy, confs, img_w, img_h, vertical_center_weight,
         horizontal_center_weight=horizontal_center_weight, vertical_center_sigma=vertical_center_sigma,
+        vertical_center_target=vertical_center_target, vertical_center_floor=vertical_center_floor,
+        operator_target_x=operator_target_x,
     )
     i = ranked[0][0]
     best_conf = float(confs[i])
@@ -422,6 +471,32 @@ def _predict_car_result(
     return results[0]
 
 
+def _predict_operator_target_x(img_array: np.ndarray, img_w: int, img_h: int) -> Optional[float]:
+    """Infer the operator direction, including people split across the seam.
+
+    Keep this inference separate from vehicles: the calibrated person size and
+    confidence do not change when callers override vehicle detection settings.
+    """
+    if not PERSON_CLASS_IDS:
+        return None
+    passes = []
+    for shift in (0, img_w // 2):
+        source = np.roll(img_array, shift=shift, axis=1) if shift else img_array
+        result = model.predict(
+            source=source, conf=OPERATOR_CONF, imgsz=OPERATOR_IMGSZ,
+            max_det=300, classes=PERSON_CLASS_IDS, verbose=False,
+        )[0]
+        if result.boxes is None or len(result.boxes) == 0:
+            passes.append({"shift": shift, "boxes": [], "confs": []})
+        else:
+            passes.append({
+                "shift": shift,
+                "boxes": result.boxes.xyxy.cpu().numpy().tolist(),
+                "confs": result.boxes.conf.cpu().numpy().tolist(),
+            })
+    return _operator_target_x(passes, img_w, img_h)
+
+
 def _rolled_verify_payload(
     img_array: np.ndarray,
     img_w: int,
@@ -431,8 +506,12 @@ def _rolled_verify_payload(
     imgsz: int,
     max_det: int,
     vertical_center_weight: float = DEFAULT_VERTICAL_CENTER_WEIGHT,
-    horizontal_center_weight: float = DEFAULT_HORIZONTAL_CENTER_WEIGHT,
+    horizontal_center_weight: float = DEFAULT_PANORAMA_HORIZONTAL_CENTER_WEIGHT,
     vertical_center_sigma: Optional[float] = DEFAULT_VERTICAL_CENTER_SIGMA,
+    *,
+    vertical_center_target: float = SHOT_VERTICAL_CENTERS["b"],
+    vertical_center_floor: float = DEFAULT_VERTICAL_CENTER_FLOOR,
+    operator_target_x: Optional[float] = None,
 ) -> Optional[Dict[str, Any]]:
     edge_candidates = _find_seam_edge_candidates(candidates, img_w, img_h)
     if not edge_candidates:
@@ -444,6 +523,8 @@ def _rolled_verify_payload(
     _, rolled_candidates = _result_to_payload(
         rolled_result, img_w, img_h, vertical_center_weight,
         horizontal_center_weight=horizontal_center_weight, vertical_center_sigma=vertical_center_sigma,
+        vertical_center_target=vertical_center_target, vertical_center_floor=vertical_center_floor,
+        operator_target_x=operator_target_x,
     )
     if not rolled_candidates:
         return None
@@ -458,6 +539,8 @@ def _rolled_verify_payload(
         vertical_center_weight=vertical_center_weight,
         horizontal_center_weight=horizontal_center_weight,
         vertical_center_sigma=vertical_center_sigma,
+        vertical_center_target=vertical_center_target, vertical_center_floor=vertical_center_floor,
+        operator_target_x=operator_target_x,
     )
 
 
@@ -557,13 +640,15 @@ def _detection_options(
         examples=[DEFAULT_VERTICAL_CENTER_WEIGHT],
     ),
     horizontal_center_weight: float = Query(
-        DEFAULT_HORIZONTAL_CENTER_WEIGHT, ge=0.0, le=4.0,
-        description=HORIZONTAL_CENTER_WEIGHT_DESCRIPTION, examples=[DEFAULT_HORIZONTAL_CENTER_WEIGHT, 0.0],
+        DEFAULT_PANORAMA_HORIZONTAL_CENTER_WEIGHT, ge=0.0, le=4.0,
+        description=HORIZONTAL_CENTER_WEIGHT_DESCRIPTION, examples=[DEFAULT_PANORAMA_HORIZONTAL_CENTER_WEIGHT, 1.0],
     ),
     vertical_center_sigma: Optional[float] = Query(
         DEFAULT_VERTICAL_CENTER_SIGMA, ge=0.01, le=0.5,
         description=VERTICAL_CENTER_SIGMA_DESCRIPTION, examples=[DEFAULT_VERTICAL_CENTER_SIGMA],
     ),
+    shot_type: Annotated[ShotType, Query(description=SHOT_TYPE_DESCRIPTION)] = "b",
+    operator_prior: bool = Query(True, description=OPERATOR_PRIOR_DESCRIPTION),
 ) -> DetectionOptions:
     return DetectionOptions(
         conf=conf,
@@ -576,6 +661,8 @@ def _detection_options(
         vertical_center_weight=vertical_center_weight,
         horizontal_center_weight=horizontal_center_weight,
         vertical_center_sigma=vertical_center_sigma,
+        shot_type=shot_type,
+        operator_prior=operator_prior,
     )
 
 
@@ -641,13 +728,15 @@ def _batch_detection_options(
         examples=[DEFAULT_VERTICAL_CENTER_WEIGHT],
     ),
     horizontal_center_weight: float = Query(
-        DEFAULT_HORIZONTAL_CENTER_WEIGHT, ge=0.0, le=4.0,
-        description=HORIZONTAL_CENTER_WEIGHT_DESCRIPTION, examples=[DEFAULT_HORIZONTAL_CENTER_WEIGHT, 0.0],
+        DEFAULT_PANORAMA_HORIZONTAL_CENTER_WEIGHT, ge=0.0, le=4.0,
+        description=HORIZONTAL_CENTER_WEIGHT_DESCRIPTION, examples=[DEFAULT_PANORAMA_HORIZONTAL_CENTER_WEIGHT, 1.0],
     ),
     vertical_center_sigma: Optional[float] = Query(
         DEFAULT_VERTICAL_CENTER_SIGMA, ge=0.01, le=0.5,
         description=VERTICAL_CENTER_SIGMA_DESCRIPTION, examples=[DEFAULT_VERTICAL_CENTER_SIGMA],
     ),
+    shot_type: Annotated[ShotType, Query(description=SHOT_TYPE_DESCRIPTION)] = "b",
+    operator_prior: bool = Query(True, description=OPERATOR_PRIOR_DESCRIPTION),
 ) -> BatchDetectionOptions:
     return BatchDetectionOptions(
         conf=conf,
@@ -661,6 +750,8 @@ def _batch_detection_options(
         vertical_center_weight=vertical_center_weight,
         horizontal_center_weight=horizontal_center_weight,
         vertical_center_sigma=vertical_center_sigma,
+        shot_type=shot_type,
+        operator_prior=operator_prior,
     )
 
 
@@ -676,6 +767,12 @@ def warm_up_model():
         classes=VEHICLE_CLASS_IDS,
         verbose=False,
     )
+    if PERSON_CLASS_IDS:
+        model.predict(
+            source=np.zeros((OPERATOR_IMGSZ, OPERATOR_IMGSZ, 3), dtype=np.uint8),
+            conf=OPERATOR_CONF, imgsz=OPERATOR_IMGSZ, classes=PERSON_CLASS_IDS,
+            verbose=False,
+        )
     app.state.model_ready = True
 
 
@@ -725,12 +822,22 @@ def _build_detection_response(
     imgsz: int,
     max_det: int,
     vertical_center_weight: float = DEFAULT_VERTICAL_CENTER_WEIGHT,
-    horizontal_center_weight: float = DEFAULT_HORIZONTAL_CENTER_WEIGHT,
+    horizontal_center_weight: float = DEFAULT_PANORAMA_HORIZONTAL_CENTER_WEIGHT,
     vertical_center_sigma: Optional[float] = DEFAULT_VERTICAL_CENTER_SIGMA,
+    *,
+    shot_type: ShotType = "b",
+    operator_prior: bool = True,
 ):
+    # No vehicle candidates means no direction cue can affect this image.
+    operator_target_x = None
+    if operator_prior and result.boxes is not None and len(result.boxes) > 0:
+        operator_target_x = _predict_operator_target_x(img_array, img_w, img_h)
+    vertical_center_target = SHOT_VERTICAL_CENTERS[shot_type]
     detection_payload, candidates = _result_to_payload(
         result, img_w, img_h, vertical_center_weight,
         horizontal_center_weight=horizontal_center_weight, vertical_center_sigma=vertical_center_sigma,
+        vertical_center_target=vertical_center_target,
+        operator_target_x=operator_target_x,
     )
     if roll_verify:
         verified_payload = _rolled_verify_payload(
@@ -744,6 +851,8 @@ def _build_detection_response(
             vertical_center_weight,
             horizontal_center_weight=horizontal_center_weight,
             vertical_center_sigma=vertical_center_sigma,
+            vertical_center_target=vertical_center_target,
+            operator_target_x=operator_target_x,
         )
         if verified_payload is not None:
             detection_payload = verified_payload
@@ -752,6 +861,8 @@ def _build_detection_response(
         "filename": filename,
         "image_size": {"w": img_w, "h": img_h},
         "app_version": APP_VERSION,
+        "status": "selected" if detection_payload["bbox_xyxy"] is not None else "not_detected",
+        "operator_prior_applied": operator_target_x is not None,
         **detection_payload,
     }
 
@@ -772,6 +883,20 @@ def _build_detection_response(
     return payload
 
 
+def _skipped_detection_response(filename: Optional[str], shot_type: ShotType) -> Dict[str, Any]:
+    return {
+        "filename": filename,
+        "image_size": None,
+        "app_version": APP_VERSION,
+        "status": "skipped",
+        "skip_reason": shot_type,
+        "bbox_xyxy": None,
+        "confidence": None,
+        "wraps_x": False,
+        "operator_prior_applied": False,
+    }
+
+
 @app.post(
     "/detect",
     response_model=DetectionResponse,
@@ -780,7 +905,7 @@ def _build_detection_response(
     summary="Detect the main vehicle in one image",
     description=(
         "Accepts one uploaded image, runs YOLO vehicle detection, ranks detections "
-        "by visible area with vertical-center and horizontal center/seam priors, and optionally verifies "
+        "by visible area with bounded shot-height and operator-direction priors, and optionally verifies "
         "seam-wrapped vehicles by rerunning detection on a half-rolled panorama. "
         "Verified vehicles compete with the first-pass selection using the same score."
     ),
@@ -805,6 +930,8 @@ async def detect(
         description="Input vehicle image. JPEG and PNG are supported by Pillow decoding.",
     ),
 ):
+    if options.shot_type in SKIPPED_SHOT_TYPES:
+        return _skipped_detection_response(file.filename, options.shot_type)
     try:
         img_array, img_w, img_h = await _load_upload_image(file)
     except ValueError as exc:
@@ -829,6 +956,8 @@ async def detect(
         options.vertical_center_weight,
         horizontal_center_weight=options.horizontal_center_weight,
         vertical_center_sigma=options.vertical_center_sigma,
+        shot_type=options.shot_type,
+        operator_prior=options.operator_prior,
     )
 
 
@@ -842,7 +971,8 @@ async def detect(
         "Accepts multiple uploaded images and returns one item per file in upload "
         "order. Invalid files are reported as per-file error items while valid "
         "files continue through YOLO inference. Vehicles are ranked by visible area "
-        "with vertical-center and horizontal center/seam priors, using the same selection as /detect."
+        "with the same shot-height and operator-direction priors as /detect. "
+        "Optional multipart shot_types override the shared shot_type in upload order."
     ),
     responses={
         400: {
@@ -864,6 +994,9 @@ async def detect_batch(
         ...,
         description=f"Input vehicle images. Up to {MAX_BATCH_FILES} files are accepted.",
     ),
+    shot_types: Optional[List[ShotType]] = Form(
+        None, description="Optional semantic types in upload order; supply exactly one per file.",
+    ),
 ):
     if not files:
         raise HTTPException(status_code=400, detail="No files uploaded")
@@ -874,6 +1007,8 @@ async def detect_batch(
             detail=f"Too many files; max {MAX_BATCH_FILES}",
         )
 
+    if shot_types is not None and len(shot_types) != len(files):
+        raise HTTPException(status_code=422, detail="shot_types must contain exactly one type per file")
     responses = [None] * len(files)
 
     for start in range(0, len(files), options.chunk_size):
@@ -882,6 +1017,10 @@ async def detect_batch(
         chunk_meta = []
 
         for idx, upload in enumerate(chunk_files, start=start):
+            shot_type = shot_types[idx] if shot_types is not None else options.shot_type
+            if shot_type in SKIPPED_SHOT_TYPES:
+                responses[idx] = _skipped_detection_response(upload.filename, shot_type)
+                continue
             try:
                 img_array, img_w, img_h = await _load_upload_image(upload)
             except ValueError as exc:
@@ -899,6 +1038,7 @@ async def detect_batch(
                     "img_array": img_array,
                     "w": img_w,
                     "h": img_h,
+                    "shot_type": shot_type,
                 }
             )
 
@@ -931,6 +1071,8 @@ async def detect_batch(
                 options.vertical_center_weight,
                 horizontal_center_weight=options.horizontal_center_weight,
                 vertical_center_sigma=options.vertical_center_sigma,
+                shot_type=meta["shot_type"],
+                operator_prior=options.operator_prior,
             )
 
     return {"count": len(responses), "items": responses}

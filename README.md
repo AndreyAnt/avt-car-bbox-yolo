@@ -3,7 +3,7 @@
 FastAPI service for detecting the main vehicle bounding box in photos of cars,
 vans and trucks, with defaults tuned for raw exterior 360-degree panoramas.
 The service uses YOLO for vehicle detection, ranks candidates by visible area
-with vertical-center and horizontal center/seam priorities, and includes a
+with bounded vertical-position and operator-direction priorities, and includes a
 roll-verification pass for cars split across the left/right edge of an
 equirectangular projection.
 
@@ -181,7 +181,7 @@ Returns model and container metadata:
 {
   "ok": true,
   "model_ready": true,
-  "app_version": "0.1.20",
+  "app_version": "0.1.23",
   "model": "yolov8n.pt",
   "vehicle_class_ids": [2, 5, 7],
   "car_class_ids": [2, 5, 7]
@@ -195,7 +195,7 @@ Detect the main vehicle in one uploaded image.
 Example:
 
 ```bash
-curl -X POST "http://localhost:8000/detect?roll_verify=true&draw_output=false" \
+curl -X POST "http://localhost:8000/detect?shot_type=b&roll_verify=true&draw_output=false" \
   -F "file=@examples/a01.jpg"
 ```
 
@@ -203,15 +203,17 @@ Useful query parameters:
 
 ```text
 conf                    YOLO confidence threshold, default 0.25
-imgsz                   YOLO inference image size, default 1280
+imgsz                   Vehicle inference image size, default 1920
 max_det                 Max raw detections, default 300
 candidate_limit         Max suggestion boxes to draw, default 10
 draw_output             Include base64 JPEG with selected bbox, default false
 draw_suggestions        Draw candidate boxes when draw_output=true, default false
 roll_verify             Enable panorama seam verification, default true
 vertical_center_weight  Vertical-center bonus strength, default 1.0, range 0..4
-horizontal_center_weight  Center/seam X bonus, default 1.0, range 0..4
+horizontal_center_weight  Optional center/seam X bonus, default 0.0, range 0..4
 vertical_center_sigma   Gaussian Y prior width, default 0.035, range 0.01..0.5
+operator_prior          Enable operator-direction bonus, default true
+shot_type               a, b, c, d, other; default b
 ```
 
 Response:
@@ -223,7 +225,7 @@ Response:
     "w": 6080,
     "h": 3040
   },
-  "app_version": "0.1.20",
+  "app_version": "0.1.23",
   "bbox_xyxy": [
     5503.612548828125,
     1325.8834228515625,
@@ -231,11 +233,13 @@ Response:
     2058.998291015625
   ],
   "confidence": 0.8547395467758179,
-  "wraps_x": true
+  "wraps_x": true,
+  "status": "selected",
+  "operator_prior_applied": true
 }
 ```
 
-If `draw_output=true`, the response also includes:
+If `draw_output=true` and the shot is not skipped, the response also includes:
 
 ```json
 {
@@ -262,8 +266,23 @@ Additional query parameter:
 chunk_size         Number of images per YOLO batch call, default 8
 ```
 
-Invalid files return per-file error items while valid files continue through
-detection.
+All detection query options also apply to the batch. A shared `shot_type` query
+parameter supplies the type for every file. For mixed shot types, send one
+multipart `shot_types` value per file, in the same order:
+
+```bash
+curl -X POST "http://localhost:8000/detect-batch?chunk_size=1" \
+  -F "files=@examples/high-view.jpg" \
+  -F "files=@examples/interior.jpg" \
+  -F "shot_types=a" \
+  -F "shot_types=other"
+```
+
+When present, `shot_types` overrides the shared query value and must contain
+exactly one valid type per file; a count mismatch or invalid type returns HTTP
+422 before inference. Results retain upload order. Entries explicitly marked
+`other` are skipped; invalid exterior files return per-file errors while other files continue
+through detection.
 
 ## Supported Vehicles
 
@@ -284,136 +303,209 @@ All categories use the same area and position ranking in original inference,
 the panorama seam pass and batch requests. Model warm-up also includes all
 supported categories. This keeps SUVs that YOLO classifies as trucks or buses
 when doors or tailgates are open.
-People, motorcycles, bicycles and other categories remain excluded.
+People are detected separately only to estimate the operator's direction; they
+can never become vehicle candidates. Motorcycles, bicycles and other categories
+remain excluded from vehicle selection.
 
 `/health` reports `vehicle_class_ids`. The existing `car_class_ids` field remains
-as a compatibility alias with the same expanded list. Detection response fields
-and coordinates are unchanged.
+as a compatibility alias with the same expanded list. Vehicle bbox coordinates
+retain the same meaning for every supported category.
 
 ## Main-Car Priority
 
-By default, candidates are ranked using visible bbox area, preference for the
-vertical midpoint, and a bonus near the horizontal midpoint or panorama seam.
-These defaults target raw exterior panoramas whose subject is expected near
-those positions. All passes use the same settings.
+Vehicle bbox area is the base of the score. A bounded vertical multiplier uses
+the semantic shot type, and an optional operator-direction multiplier prefers
+vehicles on the opposite side of the camera from the operator. Confidence only
+breaks equal-score ties. All positions are measured in the original panorama,
+including circular X coordinates for boxes crossing its seam.
 
-For image height `H`, clamped bbox center `cy`, visible bbox area `A`, and
-`vertical_center_weight = w`, the base score is:
+### Shot Type and Vertical Position
 
-```text
-vertical_center_bonus = 1 - abs(2 * cy / H - 1)
-score = A * (1 + w * vertical_center_bonus)
-```
+Pass the normalized shot type from the capture application using ASCII values.
+Camera levels are normalized upstream. The service does not infer the type from
+filenames or classify interiors/details from pixels.
 
-The bonus ranges from 0 at the top/bottom to 1 at half the image height. At the
-default weight of `1`, this base-score multiplier ranges from 1x to 2x. The
-additional position multipliers below can change the resulting ranking further.
-Confidence only breaks equal-score ties.
+| `shot_type` | Meaning | Expected bbox center Y / image height |
+|---|---|---:|
+| `a` | Exterior, high camera position | 0.65 |
+| `b` | Exterior, normal camera position; default | 0.56 |
+| `c` | Exterior, low camera position | 0.49 |
+| `d` | Exterior with open doors, hood, or trunk | 0.535 |
+| `other` | Excluded shot, such as interior or detail | Skip |
 
-For example, a centered car with an area of 100,000 pixels has a base score of
-200,000. A larger foreground car with an area of 120,000 pixels and
-`cy = 0.75 * H` scores 180,000 before the additional position multipliers are applied.
+`d` is an independent profile, including in per-file `shot_types`; it is never
+converted to `b`. The difference is the expected Y center: 0.535 for `d` versus
+0.56 for `b`. The Gaussian width (0.035), floor (0.35), area exponent (1), soft Y
+weight (1), and operator weight (4) are shared unchanged.
 
-Both `/detect` and `/detect-batch` accept `vertical_center_weight` (0 through 4).
-Set it to `0` to disable this base-score bonus, or raise it to strengthen the
-preference for mid-height cars. The horizontal and Gaussian vertical priorities
-are controlled separately. This parameter applies equally to original and
-verified seam detections.
+Use `d` for exterior open-panel views and `other` for excluded details or
+interiors, based on capture metadata. Unknown values, including the retired
+names `high`, `standard`, `low`, `open`, `interior`, and `detail`, return HTTP
+422. A filename starting with `d`, `in`, or any other prefix never determines
+whether the image is processed or skipped; additional/detail frame indices are
+not hardcoded.
 
-This is a geometric heuristic, not identification of a particular vehicle.
-The default weight is a starting point; tune it against labeled crowded-parking
-photos, especially when the camera is tilted. The embedded Runpod fixtures
-verify seam geometry, but contain only selected bboxes, not competing detections;
-they do not measure selection accuracy on crowded parking lots.
-
-### Raw-Panorama Defaults
-
-Version 0.1.20 enables the raw-panorama settings by default on both detection
-endpoints: `imgsz=1280`, `horizontal_center_weight=1`, and
-`vertical_center_sigma=0.035`. These controls were introduced as opt-in settings
-in version 0.1.19. Callers no longer need to send these three query parameters;
-explicit query values still override the defaults.
-
-- `horizontal_center_weight` adds a bounded bonus near the image midpoint and
-  the horizontal seam. Its default of `1` gives up to a 2x multiplier. Set it to
-  `0` to disable horizontal-position weighting.
-- `vertical_center_sigma` adds a Gaussian preference around half the image
-  height. Its default of `0.035` is a fraction of image height. Smaller values
-  penalize vertical offsets more strongly than the original bounded bonus.
-  Omitting the parameter uses `0.035`; it does not disable the Gaussian prior.
-
-The complete score uses the original score above and the circular bbox center
-`cx` (including wrapped boxes):
+For visible bbox area `A`, normalized center `cy/H`, profile center `target_y`,
+and `vertical_center_weight = w`, the score starts with:
 
 ```text
-u = (cx / W) % 1
-dx = min(u, abs(u - 0.5), 1 - u)
-x_bonus = clamp(1 - 4 * dx, 0, 1)
-score *= 1 + horizontal_center_weight * x_bonus
-score *= exp(-0.5 * ((cy / H - 0.5) / vertical_center_sigma) ** 2)
+dy = cy / H - target_y
+soft_y = 1 + w * clamp(1 - 2 * abs(dy), 0, 1)
+gaussian_y = 0.35 + 0.65 * exp(-0.5 * (dy / vertical_center_sigma) ** 2)
+score = A * soft_y * gaussian_y
 ```
 
-Both original and verified seam candidates use these same controls. Verified
-seam candidates are scored after mapping back to original image coordinates.
-There is no bbox-height bonus. X weighting preserves half-turn symmetry, but
-does not preserve arbitrary horizontal rotation. It cannot distinguish a target
-at the seam from a competing vehicle exactly at the midpoint by position alone.
+The default `w=1` makes `soft_y` range from 1 to 2. The Gaussian multiplier
+ranges from 0.35 to 1: a displaced but large vehicle is no longer suppressed
+almost to zero. `vertical_center_sigma=0.035` controls the width of this bounded
+preference. There is no vehicle bbox-height bonus.
 
-The default request for a raw exterior panorama is:
+### Operator Direction
+
+With `operator_prior=true`, the service detects people in the original image
+and a half-width rolled image at a separate inference size of 1280 and confidence
+threshold 0.25. Person class IDs are resolved from model metadata. The detected
+person with the tallest bbox is used as the operator candidate.
+
+The opposite direction is computed on circular X. To retain the calibrated
+center/seam capture convention, its nearest anchor (0 or 0.5 of panorama width)
+is shifted 25% toward that opposite direction. Vehicle scores receive:
+
+```text
+distance = circular_distance(vehicle_center_x / W, inferred_target_x)
+operator_multiplier = 1 + 4 * exp(-0.5 * (distance / 0.125) ** 2)
+score *= operator_multiplier
+```
+
+This multiplier is bounded between 1 and 5. **If no valid person is detected,
+it is exactly 1:** selection continues with the same area and shot-type Y
+profile, without an operator bonus. A model without a `person` category also
+uses this fallback. `operator_prior=false` disables the bonus and skips both
+person-detection passes. It does not restore the old Y scoring.
+
+`operator_prior_applied` reports whether an operator direction was available and
+used in vehicle scoring. The rule assumes the operator usually stands opposite
+the photographed vehicle. The tallest detected person may be a bystander, so the
+rule is an orientation cue rather than proof of operator identity.
+
+The earlier symmetric center/seam X bonus remains available through
+`horizontal_center_weight`, but defaults to **0**. It is separate from the
+operator bonus and was disabled in the validated operator configuration. A
+nonzero value applies `1 + horizontal_center_weight * clamp(1 - 4 * dx, 0, 1)`,
+where `dx` is circular distance to the nearest center/seam anchor.
+
+### Skipped and Empty Results
+
+Shots explicitly marked `other` are skipped before image decoding or any YOLO
+inference. They return no overlay, even when `draw_output=true`:
+
+```json
+{
+  "filename": "interior.jpg",
+  "image_size": null,
+  "app_version": "0.1.23",
+  "status": "skipped",
+  "skip_reason": "other",
+  "bbox_xyxy": null,
+  "confidence": null,
+  "wraps_x": false,
+  "operator_prior_applied": false
+}
+```
+
+For an exterior with no vehicle detection, `status` is `not_detected`, the bbox
+and confidence are null, and the decoded `image_size` remains available. A
+selected vehicle has `status=selected`. Existing invalid-file errors are
+unchanged for exterior shots.
+
+### Migration from 0.1.20–0.1.22
+
+The paths `/detect` and `/detect-batch`, multipart file fields, and bbox
+coordinate convention are unchanged. Before switching a caller:
+
+1. Send `shot_type` values `a`, `b`, `c`, `d`, or `other`. Omission means `b`;
+   it does not automatically choose a profile. Use per-file `shot_types` for
+   mixed batches. For callers using the former semantic names, migrate `high`
+   to `a`, `standard` to `b`, `low` to `c`, `open` to `d`, and
+   `interior`/`detail` to `other`; the old names now return HTTP 422.
+   Remove any v0.1.22 caller-side conversion of `d` to `b`: open-panel exteriors
+   must retain `d` to use the restored Y=0.535 profile. Details remain `other`.
+2. Remove old overrides or send `imgsz=1920`,
+   `horizontal_center_weight=0`, `vertical_center_sigma=0.035`, and
+   `operator_prior=true`. The old explicit `imgsz=1280` or X weight of 1 prevents
+   the request from using the validated configuration.
+3. Handle `status=skipped` without expecting image dimensions or an overlay.
+   Continue to handle `not_detected` and per-file errors. No-person images remain
+   eligible for detection and receive no direction bonus.
+4. After deployment, verify `/health` reports `app_version: "0.1.23"`.
+
+An exterior request with a known high camera position is:
 
 ```bash
-curl -X POST "http://localhost:8000/detect" \
+curl -X POST "http://localhost:8000/detect?shot_type=a" \
   -F "file=@panorama.jpg"
 ```
 
-Check `/health` for `app_version: "0.1.20"` after deployment. Existing clients
-that explicitly send the old values must update or remove those overrides to
-use the new defaults. The routes, multipart file fields and response coordinates
-are unchanged; `imgsz` controls inference resolution, while returned bboxes
-remain in the uploaded image's pixel coordinates.
+Vehicle inference now defaults to **1920**, while operator inference uses 1280.
+A default exterior request can perform up to four inference passes: original
+and seam verification for vehicles, plus original and half-roll for people.
+For 120-megapixel panoramas, use `chunk_size=1` to limit decoded-image memory;
+measure latency and memory on the deployment host before sizing capacity.
+Returned coordinates always use the uploaded image's pixel dimensions.
 
-On the Santa Fe capture `1085-Pano-43`, these settings selected the intended
-vehicle in all 28 exterior views, compared with 12/28 using the previous defaults
-(`imgsz=640`, no X bonus or Gaussian Y prior). The capture includes 43 raw
-15520x7760 images: 28 exterior views, six detail views,
-and nine interiors. All 43 were exercised; the accuracy count covers exterior
-target selection only. Open tailgates/panels can still extend outside the bbox.
-At `imgsz=640`, four exterior images had no usable target detection, which a
-ranking change alone cannot recover. The X bonus alone reduced selection to
-11/28; the combined Y prior and higher inference size were necessary.
+Fresh v0.1.23 inference through `app.detect` on raw BMW `963-Pano-58` and
+Santa Fe `1085-Pano-43` reproduced all 76 manually reviewed vehicle selections:
+**48/48 BMW and 28/28 Santa Fe**, with 25 interior/detail frames skipped as
+`other` before inference. The restored `d` profile recovers BMW `d11`, which
+regressed when v0.1.22 mapped `d` to `b`. These captures were used to calibrate
+the scoring parameters, so the counts are not independent generalization tests.
 
-These parameters were calibrated and checked on this one raw capture, not on
-an independent validation set. Their accuracy on additional raw captures,
-including actual vans and trucks, remains to be measured. They regressed two
-previously correct Santa Fe desktop-preview selections and are not calibrated
-for previews, tilted panoramas, interiors or detail views. For the 120-megapixel
-inputs, use `chunk_size=1` on `/detect-batch` to limit decoded-image memory usage;
-single and batch calls use the same scoring.
+Fresh v0.1.23 inference also processed all 34 files in
+`NArNMYE2yV/previews_desktop`, preserving `b` and `d` as distinct types.
+The target was selected in **24/28 full-vehicle views** (14/14 `b`, 10/14 `d`);
+remaining misses are `d5`, `d7`, `d9`, and `d14`. In the remaining six previews,
+the whole target is absent or only a detail is visible. They were processed
+without filename-based exclusions; explicit `other` metadata skips them.
+
+Those files are 1484x636 cropped perspective previews, not full 360-degree
+panoramas. Opposite-X and seam assumptions cannot be established from these
+previews. One detected "person" was printed on a dealership poster; successful
+selection there does not validate operator identification.
+
+At 1280, four BMW frames lacked a usable target detection, which ranking changes
+alone could not recover. The two historical captures were used for parameter
+selection, not held out as independent tests. Correct vehicle identity does not
+guarantee a bbox enclosing every open door, hood, or tailgate. Additional
+captures, vans/trucks, no-person scenes, and different bystander arrangements
+still require validation.
 
 ## Roll Verification Logic
 
 The detection flow is:
 
-1. Run YOLO on the original image.
-2. Rank car candidates by area with the vertical and horizontal position
-   priorities. Confidence only breaks exact score ties.
-3. If a meaningful candidate touches the left or right panorama edge, roll the
-   image horizontally by half its width.
-4. Run YOLO on the rolled image.
-5. Map rolled detections back into the original coordinate system.
+1. Skip shots explicitly marked `other` in metadata; keep `d` as its own profile.
+2. Run vehicle YOLO on the original exterior image. If enabled, detect people
+   in the original and half-rolled panorama to estimate operator direction.
+3. Rank vehicle candidates by area, the shot-type Y profile, and the available
+   operator bonus. Confidence only breaks exact score ties.
+4. If a meaningful vehicle candidate touches a panorama edge and `roll_verify`
+   is enabled, detect vehicles in a half-width rolled image.
+5. Map rolled vehicle detections back to the original coordinate system.
 6. Keep mapped detections only if they become `wraps_x=true` and overlap a
    first-pass edge candidate strongly enough.
-7. Compare verified cars with the first-pass winner using the same priority
-   score and confidence tie-breaker. A seam car does not automatically replace
-   the main car; exact score/confidence ties retain the first-pass selection.
+7. Compare verified cars with the first-pass winner using the same original
+   operator direction, Y profile, and score. A seam car does not automatically
+   replace the main car; exact score/confidence ties retain the first selection.
 
-This handles cases where YOLO sees only one side of a car at the panorama seam,
-then sees the full car after the half-roll.
+Operator half-roll detection is independent of `roll_verify`, which controls
+vehicle seam verification. This prevents the seam location from splitting the
+operator candidate when vehicle verification is disabled.
 
 ## Runpod Helper
 
 `findCar.sh` sends one image to a Runpod endpoint, waits for `/ping`, saves the
-drawn output image, and saves the response JSON.
+drawn output image when available, and saves the response JSON. Skipped shots
+are reported without treating the absent overlay as an error.
 
 Create `.env` locally:
 
@@ -423,11 +515,13 @@ RUNPOD_BASE_URL=https://your-runpod-endpoint
 RUNPOD_CANDIDATE_LIMIT=10
 RUNPOD_DRAW_SUGGESTIONS=false
 RUNPOD_MAX_DET=300
-RUNPOD_IMGSZ=1280
+RUNPOD_IMGSZ=1920
 RUNPOD_ROLL_VERIFY=true
 RUNPOD_VERTICAL_CENTER_WEIGHT=1.0
-RUNPOD_HORIZONTAL_CENTER_WEIGHT=1.0
+RUNPOD_HORIZONTAL_CENTER_WEIGHT=0.0
 RUNPOD_VERTICAL_CENTER_SIGMA=0.035
+RUNPOD_OPERATOR_PRIOR=true
+RUNPOD_SHOT_TYPE=b
 RUNPOD_WARMUP_TIMEOUT_SECONDS=180
 RUNPOD_POLL_INTERVAL_SECONDS=2
 RUNPOD_PING_MAX_TIME_SECONDS=10
@@ -442,9 +536,10 @@ zsh findCar.sh /path/to/image.jpg
 The helper uses the raw defaults above when the corresponding environment
 variables are unset or empty. Explicit environment values override them, so
 update any existing `.env` values that still select the old settings. The API's
-matching defaults require version 0.1.20; check `/health` to verify the deployed
-version. Earlier servers may use different defaults or ignore unsupported query
-parameters.
+matching defaults require version 0.1.23; check `/health` to verify the deployed
+version. Set `RUNPOD_SHOT_TYPE` to the actual type for each image (`a`, `b`, `c`,
+`d`, or `other`). The helper preserves `d` in the request.
+Earlier servers may use different defaults or ignore unsupported query parameters.
 
 Or choose an output image path:
 
@@ -496,14 +591,14 @@ docker run --rm --gpus all -p 8000:8000 antropov/avt-car-bbox-yolo:gpu-local
 Build a release tag for the default CPU image:
 
 ```bash
-docker build -t antropov/avt-car-bbox-yolo:0.1.20 .
+docker build -t antropov/avt-car-bbox-yolo:0.1.23 .
 ```
 
 Push:
 
 ```bash
-docker push antropov/avt-car-bbox-yolo:0.1.20
-docker tag antropov/avt-car-bbox-yolo:0.1.20 antropov/avt-car-bbox-yolo:latest
+docker push antropov/avt-car-bbox-yolo:0.1.23
+docker tag antropov/avt-car-bbox-yolo:0.1.23 antropov/avt-car-bbox-yolo:latest
 docker push antropov/avt-car-bbox-yolo:latest
 ```
 
@@ -515,7 +610,7 @@ The API reports its app version in both `/health` and detection responses:
 
 ```json
 {
-  "app_version": "0.1.20"
+  "app_version": "0.1.23"
 }
 ```
 
